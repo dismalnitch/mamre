@@ -680,7 +680,7 @@ impl<T: Clone> OpLog<T> {
                                 let item = out.ids.as_ref().expect("kept for marks").get(pos);
                                 out.mark(item, Some(pos), level);
                             }
-                            Op::Aside(_) => {}
+                            Op::Aside(_) | Op::Elsewhere => {}
                         }
                     }
                     let last = lv + n - 1;
@@ -901,7 +901,7 @@ impl<T: Clone> OpLog<T> {
                 let item = out.ids.as_ref().expect("kept for marks").get(pos);
                 out.mark(item, Some(pos), level);
             }
-            Op::Aside(_) => {}
+            Op::Aside(_) | Op::Elsewhere => {}
             Op::Move { pos, len, to } => {
                 debug_assert_eq!(n, 1, "moves don't run");
                 // Nothing else is going on: it moves what it names.
@@ -1071,7 +1071,7 @@ impl<'a, T: Clone> Walk<'a, T> {
                 unreachable!("a log with moves takes the moves path")
             }
             Op::Mark { pos, level } => self.mark(lv, pos, level, out),
-            Op::Aside(_) => {}
+            Op::Aside(_) | Op::Elsewhere => {}
         }
         self.prepared = vec![lv];
     }
@@ -1095,6 +1095,8 @@ impl<'a, T: Clone> Walk<'a, T> {
                 self.carry_on_deleting(lv, n - 1, out.as_deref_mut());
                 true
             }
+            // Not this text's: nothing to do for the rest either.
+            Kind::Elsewhere | Kind::Set | Kind::Remove => true,
             // One at a time.
             Kind::Undelete | Kind::Move | Kind::Mark | Kind::Undo | Kind::Aside => false,
         };
@@ -1232,7 +1234,7 @@ impl<'a, T: Clone> Walk<'a, T> {
             }
             // A mark shows nothing and hides nothing, and a range isn't the
             // text's.
-            if matches!(kind, Kind::Mark | Kind::Aside) {
+            if matches!(kind, Kind::Mark | Kind::Aside | Kind::Elsewhere) {
                 i += 1;
                 continue;
             }
