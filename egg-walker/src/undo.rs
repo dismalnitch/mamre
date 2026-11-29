@@ -27,6 +27,7 @@ use std::ops::Range;
 
 use crate::accountant::Accountant;
 use crate::oplog::{AgentId, Aside, CommentState, Kind, Lv, Op, OpLog};
+use crate::value::Value;
 use crate::walk::Change;
 
 /// A local writer's undo and redo stacks, by its steps' first seqs.
@@ -158,14 +159,15 @@ impl Accountant {
         // what undid it.
         let mut cancelled: HashSet<Lv> = HashSet::new();
         for &e in &events {
-            let target = match log.event(e).op {
+            // In whichever text (#69).
+            let target = match log.op_raw(e) {
                 Op::Undelete { target } | Op::Undo { target } => target,
                 _ => continue,
             };
             if in_step.contains(&target) {
                 cancelled.insert(target);
                 // Deletes are undone for good: the pair cancels.
-                if log.kind(target) == Kind::Delete {
+                if log.raw_kind(target) == Kind::Delete {
                     cancelled.insert(e);
                 }
             }
@@ -189,6 +191,9 @@ impl Accountant {
         // they're still the latest.
         let mut repins: Vec<Lv> = Vec::new();
         let mut repinned: Vec<(Lv, Lv, Lv)> = Vec::new();
+        // Events elsewhere (#69): each text container's, and map writes.
+        let mut texts: BTreeMap<Lv, Vec<Lv>> = BTreeMap::new();
+        let mut writes: Vec<Lv> = Vec::new();
         let commented: HashSet<Lv> = events
             .iter()
             .copied()
@@ -257,10 +262,16 @@ impl Accountant {
                         repins.push(link);
                     }
                 }
+                Op::Elsewhere => match log.target(e) {
+                    _ if log.write(e).is_some() => writes.push(e),
+                    Some(c) => texts.entry(c).or_default().push(e),
+                    None => unreachable!("only a map's writes are elsewhere without a target"),
+                },
             }
         }
         let start = log.next_seq[agent.index()];
         let mut v = self.version().to_vec();
+        let now = v.clone();
         log.begin_group(agent);
         // Marks back where they were before the step: positions don't move.
         // An item that's deleted now (a move's original, #68) gets its
@@ -332,8 +343,68 @@ impl Accountant {
         for (link, s, e) in repinned {
             v = log.add_repin(agent, &v, link, s, e);
         }
+        for (text, evs) in texts {
+            v = self.reverse_text(log, agent, &now, v, text, &evs);
+        }
+        if !writes.is_empty() {
+            let before = log.event(events[0]).parents;
+            v = reverse_writes(log, agent, &now, &before, v, &writes, &in_step);
+        }
         log.end_group(agent);
         (start..log.next_seq[agent.index()], v)
+    }
+
+    /// Reverses a step's events `evs` in text container `text` (#69), as
+    /// the root text's are: its inserts deleted where they show, its
+    /// deletes undone, its undeletes deleted again. Over the container's own
+    /// books at `now`, the version before the undo. Returns the version
+    /// after, from `v`.
+    fn reverse_text<T: Clone>(
+        &self,
+        log: &mut OpLog<T>,
+        agent: AgentId,
+        now: &[Lv],
+        mut v: Vec<Lv>,
+        text: Lv,
+        evs: &[Lv],
+    ) -> Vec<Lv> {
+        let own = log.container_log(text);
+        let mut books = Accountant::new();
+        books.merge(&own, now);
+        let mut to_delete: BTreeSet<Lv> = BTreeSet::new();
+        let mut to_undo: Vec<Lv> = Vec::new();
+        for &e in evs {
+            match own.op(e) {
+                Op::Insert { .. } => {
+                    to_delete.insert(e);
+                }
+                Op::Delete { .. } => to_undo.push(e),
+                Op::Undelete { target } => {
+                    to_delete.insert(books.deleted_by(&own, target));
+                }
+                _ => unreachable!("a text container holds only inserts, deletes and undeletes"),
+            }
+        }
+        let mut at: Vec<usize> = books
+            .identities()
+            .positions(&to_delete)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        at.sort_unstable();
+        while let Some(&last) = at.last() {
+            let mut first = last;
+            while at.len() > 1 && at[at.len() - 2] + 1 == first {
+                at.pop();
+                first -= 1;
+            }
+            at.pop();
+            v = log.add_delete_in(text, agent, &v, first..last + 1);
+        }
+        if !to_undo.is_empty() {
+            v = log.add_undo(agent, &v, to_undo);
+        }
+        v
     }
 
     /// The item delete `d` removed.
@@ -385,4 +456,43 @@ impl Accountant {
             .filter(|&(item, old)| old != last[&item])
             .collect()
     }
+}
+
+/// Puts back what a step's map writes `writes` changed (#70): each key
+/// they wrote whose winning write at `now` is still the step's (`in_step`)
+/// goes back to what it held at `before`, the step's start. A container it
+/// held comes back by reference, so it's the same container. Returns the
+/// version after, from `v`.
+fn reverse_writes<T: Clone>(
+    log: &mut OpLog<T>,
+    agent: AgentId,
+    now: &[Lv],
+    before: &[Lv],
+    mut v: Vec<Lv>,
+    writes: &[Lv],
+    in_step: &HashSet<Lv>,
+) -> Vec<Lv> {
+    let mut keys: BTreeMap<Option<Lv>, BTreeSet<String>> = BTreeMap::new();
+    for &w in writes {
+        let (map, key, _) = log.write(w).expect("a map's write");
+        keys.entry(map).or_default().insert(key.to_string());
+    }
+    for (map, keys) in keys {
+        let then = log.map_writes(map, now);
+        let was = log.map_writes(map, before);
+        for key in keys {
+            if !then.get(&key).is_some_and(|w| in_step.contains(&w.by)) {
+                continue;
+            }
+            v = match was.get(&key) {
+                Some(w) => match &w.value {
+                    Some(Value::New(_)) => log.add_set(map, agent, &v, &key, Value::Ref(w.by)),
+                    Some(value) => log.add_set(map, agent, &v, &key, value.clone()),
+                    None => log.add_remove(map, agent, &v, &key),
+                },
+                None => log.add_remove(map, agent, &v, &key),
+            };
+        }
+    }
+    v
 }
