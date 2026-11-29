@@ -4,7 +4,8 @@
 //! it by agent and sequence number.
 //!
 //! ```text
-//! chunk     = compression (byte, 0: none), agents, runs, [extension]
+//! chunk     = compression (byte, 0: none), agents, runs, [containers],
+//!             [extension]
 //! agents    = count, then each name (length, UTF-8)
 //! runs      = count, then each run
 //! run       = agent (index into agents)
@@ -40,8 +41,19 @@
 //!                         {"comment_set": {"comment", "state"}}, and a
 //!                         body's edits, a character each:
 //!                         {"body_insert": {"comment", "pos", "item"}},
-//!                         {"body_delete": {"comment", "pos"}}
+//!                         {"body_delete": {"comment", "pos"}}. A
+//!                         re-pin (#85): {"repin": {"link", "start",
+//!                         "end"}}, a comment or range pinned to other
+//!                         inserts
+//!             7 set:      key (length, UTF-8), value (see `value.rs`):
+//!                         one write to a map (#70), one event per run
+//!             8 remove:   key: one write to a map
 //!             (other kinds are reserved for other kinds of event)
+//! containers = only if a run has a target (#69): count, then each the
+//!             event that made the container, as a table ref
+//! table ref = varint v: v even, the chunk's (v / 2)-th event, counting
+//!             from its first; v odd, agent v / 2 (into agents), then its
+//!             seq
 //! extension = what the chunk carries beside its runs, as JSON (see
 //!             `ext.rs`); only when there's something in it. So far:
 //!             "steps" (#14): for each agent, by name, the seqs where its
@@ -49,11 +61,14 @@
 //!             agent's events in the chunk, and the one just before them
 //!             (a step left open by the last save, closed since). An
 //!             agent's events after its last end are an open step.
-//! target    = varint, never 0. With no target, a run edits the document's
-//!             text, so text costs nothing for this. Other structures (ink,
-//!             comments) share the log, so they share its one order and one
-//!             undo history; this version knows none, and refuses a chunk
-//!             that edits one, since a later event could depend on it.
+//! target    = varint, never 0: an index into the chunk's container table,
+//!             plus one (#69). With no target, a run edits the document's
+//!             root that suits its op: the root text (ops 0–6), or the root
+//!             map (7, 8). So text costs nothing for this. A target is an
+//!             earlier event that made a container (a set of a new one),
+//!             which the run's first event saw; a text container takes
+//!             inserts, deletes and undos of its own deletes, a map sets and
+//!             removes. (Versions before #69 refused any target.)
 //! ref       = varint v:
 //!             v even: an event in this chunk, v / 2 events before this
 //!                     run's first
@@ -83,6 +98,7 @@ use mamre::codec::{
 
 use crate::ext::{self, AsideJson, ChunkExt, Named};
 use crate::oplog::{AgentId, Aside, Kind, Lv, Op, OpLog, RunOp, normalize};
+use crate::value::{ContainerKind, Value};
 
 const INSERT: u64 = 0;
 const DELETE: u64 = 1;
@@ -91,6 +107,8 @@ const MOVE: u64 = 3;
 const MARK: u64 = 4;
 const COPY: u64 = 5;
 const ASIDE: u64 = 6;
+const SET: u64 = 7;
+const REMOVE: u64 = 8;
 
 // Encoding and decoding mirror each other, step by step:
 //
@@ -124,12 +142,22 @@ enum RawOp<T> {
     /// Sources as (the first, how many of its agent's from there).
     Copy { pos: usize, len: usize, sources: Vec<(Ref, usize)> },
     Aside(AsideJson),
+    Set { key: String, value: RawValue },
+    Remove { key: String },
+}
+
+/// A value as read: a reference not yet resolved.
+enum RawValue {
+    Value(Value),
+    Ref(Ref),
 }
 
 struct RawRun<T> {
     agent: usize,
     seq: u64,
     parents: Vec<Ref>,
+    /// The container it edits, as an index into the chunk's table.
+    target: Option<usize>,
     op: RawOp<T>,
 }
 
@@ -139,7 +167,11 @@ impl<T> RawRun<T> {
             RawOp::Insert { items, .. } => items.len(),
             RawOp::Delete { len, .. } | RawOp::Copy { len, .. } => *len,
             RawOp::Undo { targets } => targets.len(),
-            RawOp::Move { .. } | RawOp::Mark { .. } | RawOp::Aside(_) => 1,
+            RawOp::Move { .. }
+            | RawOp::Mark { .. }
+            | RawOp::Aside(_)
+            | RawOp::Set { .. }
+            | RawOp::Remove { .. } => 1,
         }
     }
 }
@@ -201,6 +233,23 @@ impl AgentTable {
     }
 }
 
+/// The containers a chunk's runs edit (#69), in order of first mention:
+/// each named by the event that made it.
+#[derive(Default)]
+struct ContainerTable {
+    containers: Vec<Lv>,
+    index: HashMap<Lv, usize>,
+}
+
+impl ContainerTable {
+    fn name(&mut self, c: Lv) -> usize {
+        *self.index.entry(c).or_insert_with(|| {
+            self.containers.push(c);
+            self.containers.len() - 1
+        })
+    }
+}
+
 /// Each agent's seq where its last run so far in the chunk ended (0 before
 /// its first): a run's seq is written as its difference from that.
 #[derive(Default)]
@@ -246,6 +295,12 @@ impl<T: Clone + Codec> OpLog<T> {
         let spans = Spans::new(spans, self.len());
         let pieces = self.pieces(&spans);
         let agents = self.chunk_agents(&pieces, &spans);
+        let mut containers = ContainerTable::default();
+        for (r, _) in &pieces {
+            if let Some(c) = self.runs[*r].target {
+                containers.name(c);
+            }
+        }
         out.push(0); // No compression.
         self.put_agents(out, &agents.agents);
         put_usize(out, pieces.len());
@@ -253,10 +308,19 @@ impl<T: Clone + Codec> OpLog<T> {
             log: self,
             spans: &spans,
             agents: &agents,
+            containers: &containers,
         };
         let mut seqs = Seqs::default();
         for piece in &pieces {
             writer.put_run(out, piece, &mut seqs);
+        }
+        // The container table, only if a run has a target: text alone is
+        // what it was before containers.
+        if !containers.containers.is_empty() {
+            put_usize(out, containers.containers.len());
+            for &c in &containers.containers {
+                writer.put_table_ref(out, c);
+            }
         }
         let steps = self.chunk_steps(&pieces, &agents);
         let side = ChunkExt { steps };
@@ -370,6 +434,9 @@ impl<T: Clone + Codec> OpLog<T> {
             for p in self.piece_parents(*r, range.start) {
                 outside(p);
             }
+            if let Some(c) = run.target {
+                outside(c);
+            }
             match run.op {
                 RunOp::Undelete { target, .. } => {
                     for t in target + (range.start - run.start)..target + (range.end - run.start) {
@@ -382,6 +449,7 @@ impl<T: Clone + Codec> OpLog<T> {
                         outside(source);
                     }
                 }
+                RunOp::Set { value: Value::Ref(lv), .. } => outside(lv),
                 _ => {}
             }
         }
@@ -413,9 +481,9 @@ impl<T: Clone + Codec> OpLog<T> {
     /// to events this log doesn't have, nothing is added.
     pub fn decode_chunk(&mut self, mut bytes: &[u8]) -> Result<usize, DecodeError> {
         let input = &mut bytes;
-        let (names, runs, side) = parse_chunk::<T>(input)?;
+        let (names, runs, table, side) = parse_chunk::<T>(input)?;
         let steps = get_steps(&side, &names)?;
-        let mut planner = Planner::new(self, &names);
+        let mut planner = Planner::new(self, &names, table);
         let mut planned = Vec::new();
         for run in runs {
             planned.extend(planner.plan_run(run)?);
@@ -444,12 +512,13 @@ impl<T: Clone + Codec> OpLog<T> {
             agent,
             seq,
             parents,
+            target,
             op,
         } in planned
         {
             match op {
                 PlannedOp::Run(op) => {
-                    self.push_run(ids[agent], seq, normalize(parents), op);
+                    self.push_run(target, ids[agent], seq, normalize(parents), op);
                 }
                 PlannedOp::Undos(ops) => {
                     let mut parents = parents;
@@ -462,7 +531,7 @@ impl<T: Clone + Codec> OpLog<T> {
                     // The sources are earlier, so here by now.
                     let items = sources.iter().map(|&s| self.item(s)).collect();
                     let op = RunOp::Insert { pos, items };
-                    let first = self.push_run(ids[agent], seq, normalize(parents), op);
+                    let first = self.push_run(target, ids[agent], seq, normalize(parents), op);
                     for (k, s) in sources.into_iter().enumerate() {
                         self.note_source(first + k, s);
                     }
@@ -478,6 +547,7 @@ struct Writer<'a, T> {
     log: &'a OpLog<T>,
     spans: &'a Spans,
     agents: &'a AgentTable,
+    containers: &'a ContainerTable,
 }
 
 impl<T: Clone + Codec> Writer<'_, T> {
@@ -500,20 +570,94 @@ impl<T: Clone + Codec> Writer<'_, T> {
         for p in parents {
             self.put_ref(out, p, first);
         }
+        let target = run.target.map(|c| self.containers.index[&c]);
         if self.log.source(range.start).is_some() {
-            self.put_copy(out, &run.op, k, range.clone(), first);
+            self.put_copy(out, &run.op, k, range.clone(), first, target);
         } else {
-            self.put_op(out, &run.op, k..k + range.len(), first);
+            self.put_op(out, &run.op, k..k + range.len(), first, target);
+        }
+    }
+
+    /// Writes a run's tag: its op's kind, and its target if it has one
+    /// (an index into the chunk's container table, plus one). Mirrors
+    /// [`get_op`].
+    fn put_tag(&self, out: &mut Vec<u8>, kind: u64, target: Option<usize>) {
+        match target {
+            None => put_varint(out, kind << 1),
+            Some(t) => {
+                put_varint(out, (kind << 1) | 1);
+                put_usize(out, t + 1);
+            }
+        }
+    }
+
+    /// Writes a container table entry: an event of the chunk by its place
+    /// in it (`2k`), one from before by agent and seq (`2a + 1`, seq).
+    /// Mirrors [`get_table`].
+    fn put_table_ref(&self, out: &mut Vec<u8>, lv: Lv) {
+        match self.spans.index(lv) {
+            Some(at) => put_usize(out, at << 1),
+            None => {
+                let run = self.log.run_of(lv);
+                put_usize(out, (self.agents.index[&run.agent] << 1) | 1);
+                put_varint(out, run.seq + (lv - run.start) as u64);
+            }
+        }
+    }
+
+    /// Writes a value (see `value.rs`). Mirrors [`get_value`].
+    fn put_value(&self, out: &mut Vec<u8>, value: &Value, first: usize) {
+        match value {
+            Value::Null => out.push(0),
+            Value::Bool(false) => out.push(1),
+            Value::Bool(true) => out.push(2),
+            Value::Int(n) => {
+                out.push(3);
+                n.encode(out);
+            }
+            Value::Float(f) => {
+                out.push(4);
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+            Value::Str(s) => {
+                out.push(5);
+                put_str(out, s);
+            }
+            Value::Bytes(b) => {
+                out.push(6);
+                put_usize(out, b.len());
+                out.extend_from_slice(b);
+            }
+            Value::Blob(h) => {
+                out.push(7);
+                out.extend_from_slice(h);
+            }
+            Value::Ref(lv) => {
+                out.push(8);
+                self.put_ref(out, *lv, first);
+            }
+            Value::New(kind) => {
+                out.push(9);
+                put_varint(out, kind.code());
+            }
         }
     }
 
     /// Writes pasted inserts `range`, from `k` in their run: a copy.
     /// Mirrors the copy in [`get_op`].
-    fn put_copy(&self, out: &mut Vec<u8>, op: &RunOp<T>, k: usize, range: Range<Lv>, first: usize) {
+    fn put_copy(
+        &self,
+        out: &mut Vec<u8>,
+        op: &RunOp<T>,
+        k: usize,
+        range: Range<Lv>,
+        first: usize,
+        target: Option<usize>,
+    ) {
         let RunOp::Insert { pos, .. } = op else {
             unreachable!("only inserts are pasted")
         };
-        put_varint(out, COPY << 1);
+        self.put_tag(out, COPY, target);
         put_usize(out, pos + k);
         put_usize(out, range.len());
         for (source, len) in self.log.copy_sources(range) {
@@ -524,43 +668,53 @@ impl<T: Clone + Codec> Writer<'_, T> {
 
     /// Writes events `ks` (counted from the run's first) of a run's op: its
     /// tag, then its fields. Mirrors [`get_op`].
-    fn put_op(&self, out: &mut Vec<u8>, op: &RunOp<T>, ks: Range<usize>, first: usize) {
+    fn put_op(&self, out: &mut Vec<u8>, op: &RunOp<T>, ks: Range<usize>, first: usize, target: Option<usize>) {
         match op {
             RunOp::Insert { pos, items } => {
-                put_varint(out, INSERT << 1);
+                self.put_tag(out, INSERT, target);
                 put_usize(out, pos + ks.start);
                 put_usize(out, ks.len());
                 T::encode_run(&items[ks], out);
             }
             RunOp::Delete { pos, .. } => {
-                put_varint(out, DELETE << 1);
+                self.put_tag(out, DELETE, target);
                 put_usize(out, *pos);
                 put_usize(out, ks.len());
             }
-            RunOp::Undelete { target, .. } => {
-                put_varint(out, UNDO << 1);
+            RunOp::Undelete { target: undone, .. } => {
+                self.put_tag(out, UNDO, target);
                 put_usize(out, ks.len());
                 for k in ks {
-                    self.put_ref(out, target + k, first);
+                    self.put_ref(out, undone + k, first);
                 }
             }
-            RunOp::Undo { target } => {
-                put_varint(out, UNDO << 1);
+            RunOp::Undo { target: undone } => {
+                self.put_tag(out, UNDO, target);
                 put_usize(out, 1);
-                self.put_ref(out, *target, first);
+                self.put_ref(out, *undone, first);
             }
             RunOp::Aside(aside) => {
-                put_varint(out, ASIDE << 1);
+                self.put_tag(out, ASIDE, target);
                 ext::put_json(out, &self.aside_json(aside));
             }
+            RunOp::Set { key, value } => {
+                self.put_tag(out, SET, target);
+                put_str(out, key);
+                self.put_value(out, value, first);
+            }
+            RunOp::Remove { key } => {
+                self.put_tag(out, REMOVE, target);
+                put_str(out, key);
+            }
+            RunOp::Foreign { .. } => unreachable!("a container's own log is never written"),
             RunOp::Move { pos, len, to } => {
-                put_varint(out, MOVE << 1);
+                self.put_tag(out, MOVE, target);
                 put_usize(out, *pos);
                 put_usize(out, *len);
                 put_usize(out, *to);
             }
             RunOp::Mark { pos, level } => {
-                put_varint(out, MARK << 1);
+                self.put_tag(out, MARK, target);
                 put_usize(out, *pos);
                 put_usize(out, *level as usize);
             }
@@ -600,6 +754,11 @@ impl<T: Clone + Codec> Writer<'_, T> {
                 comment: self.named(*comment),
                 pos: *pos,
                 item: *item,
+            },
+            Aside::Repin { link, start, end } => AsideJson::Repin {
+                link: self.named(*link),
+                start: self.named(*start),
+                end: self.named(*end),
             },
             Aside::BodyDelete { comment, pos } => AsideJson::BodyDelete {
                 comment: self.named(*comment),
@@ -642,6 +801,8 @@ struct PlannedRun<T> {
     agent: usize,
     seq: u64,
     parents: Vec<Lv>,
+    /// The container it edits (#69), checked.
+    target: Option<Lv>,
     op: PlannedOp<T>,
 }
 
@@ -677,10 +838,16 @@ struct Planner<'a, T> {
     new_ranges: std::collections::HashSet<Lv>,
     /// The new events that add a comment, for its later events to name.
     new_comments: std::collections::HashSet<Lv>,
+    /// The chunk's container table (#69), as read.
+    table: Vec<TableRef>,
+    /// The container each new event edits so far.
+    new_targets: Vec<Option<Lv>>,
+    /// The new events that make a container, and its kind.
+    new_containers: HashMap<Lv, ContainerKind>,
 }
 
 impl<'a, T: Clone> Planner<'a, T> {
-    fn new(log: &'a OpLog<T>, names: &'a [String]) -> Self {
+    fn new(log: &'a OpLog<T>, names: &'a [String], table: Vec<TableRef>) -> Self {
         let agents: Vec<Option<AgentId>> = names.iter().map(|n| log.agent_by_name(n)).collect();
         let have: Vec<u64> = agents
             .iter()
@@ -700,6 +867,50 @@ impl<'a, T: Clone> Planner<'a, T> {
             planned: vec![Vec::new(); names.len()],
             new_ranges: Default::default(),
             new_comments: Default::default(),
+            table,
+            new_targets: Vec::new(),
+            new_containers: HashMap::new(),
+        }
+    }
+
+    /// The container a run's target names, from a run whose first event
+    /// is `first` in the chunk: an earlier event that made one, which the
+    /// run's first event saw.
+    fn container(&self, index: usize, first: usize, parents: &[Lv]) -> Result<(Lv, ContainerKind), DecodeError> {
+        let bad = DecodeError::Invalid("a target that isn't an earlier container its run saw");
+        let c = match *self.table.get(index).ok_or(DecodeError::Invalid("a target past the container table"))? {
+            TableRef::Chunk(k) => *self.lvs[..first].get(k).ok_or(bad.clone())?,
+            TableRef::Before { agent, seq } => {
+                let a = self
+                    .agents
+                    .get(agent)
+                    .ok_or(DecodeError::Invalid("an agent the chunk doesn't name"))?;
+                a.and_then(|a| self.log.find(a, seq))
+                    .ok_or(DecodeError::Invalid("an event this log doesn't have"))?
+            }
+        };
+        let kind = self.container_kind(c).ok_or(bad.clone())?;
+        if !self.saw(parents, c) {
+            return Err(bad);
+        }
+        Ok((c, kind))
+    }
+
+    /// The kind of container event `lv` made, in the log or planned.
+    fn container_kind(&self, lv: Lv) -> Option<ContainerKind> {
+        if lv < self.log.len() {
+            self.log.container_kind(lv)
+        } else {
+            self.new_containers.get(&lv).copied()
+        }
+    }
+
+    /// The container event `lv` edits, in the log or planned.
+    fn target_of(&self, lv: Lv) -> Option<Lv> {
+        if lv < self.log.len() {
+            self.log.target(lv)
+        } else {
+            self.new_targets[lv - self.log.len()]
         }
     }
 
@@ -732,13 +943,32 @@ impl<'a, T: Clone> Planner<'a, T> {
         } else {
             vec![self.lvs[first + known - 1]]
         };
+        // What the run edits (#69): its container, which must suit its op.
+        let target = match run.target {
+            None => None,
+            Some(i) => {
+                let first_parents = if known == 0 { parents.clone() } else { vec![self.lvs[first]] };
+                let (c, kind) = self.container(i, first, &first_parents)?;
+                let suits = match kind {
+                    ContainerKind::Text => {
+                        matches!(run.op, RawOp::Insert { .. } | RawOp::Delete { .. } | RawOp::Undo { .. })
+                    }
+                    ContainerKind::Map => matches!(run.op, RawOp::Set { .. } | RawOp::Remove { .. }),
+                };
+                if !suits {
+                    return Err(DecodeError::Invalid("an op that doesn't suit its container"));
+                }
+                Some(c)
+            }
+        };
         let start = self.next;
         self.lvs.extend(start..start + n);
         self.next += n;
         self.planned[run.agent].push((seq, start, n));
         self.new_parents.push(parents.clone());
         self.new_parents.extend((start..start + n - 1).map(|p| vec![p]));
-        let op = self.plan_op(run.op, known, n, first)?;
+        self.new_targets.extend(std::iter::repeat_n(target, n));
+        let op = self.plan_op(run.op, known, n, first, target)?;
         // An undo names something its event saw (mamre#9): a peer could
         // send one that doesn't, and the walk would take it back where it
         // never was.
@@ -756,6 +986,7 @@ impl<'a, T: Clone> Planner<'a, T> {
             agent: run.agent,
             seq,
             parents,
+            target,
             op,
         }))
     }
@@ -808,6 +1039,7 @@ impl<'a, T: Clone> Planner<'a, T> {
         known: usize,
         n: usize,
         first: usize,
+        target: Option<Lv>,
     ) -> Result<PlannedOp<T>, DecodeError> {
         Ok(match op {
             RawOp::Insert { pos, mut items } => {
@@ -847,7 +1079,7 @@ impl<'a, T: Clone> Planner<'a, T> {
                     for j in 0..len as u64 {
                         let seq = seq.checked_add(j).ok_or(DecodeError::Overflow)?;
                         let at = self.lv_of(agent, seq)?;
-                        if at >= before || self.kind(at) != Some(Kind::Insert) {
+                        if at >= before || self.kind(at) != Some(Kind::Insert) || self.target_of(at).is_some() {
                             return Err(DecodeError::Invalid(
                                 "a copy of something not an earlier insert",
                             ));
@@ -876,10 +1108,30 @@ impl<'a, T: Clone> Planner<'a, T> {
                 self.new_kinds.push(Kind::Aside);
                 PlannedOp::Run(RunOp::Aside(aside))
             }
+            RawOp::Set { key, value } => {
+                let lv = self.next - 1;
+                let value = match value {
+                    RawValue::Value(v) => v,
+                    RawValue::Ref(r) => Value::Ref(self.resolve(r, first)?),
+                };
+                if let Value::New(kind) = value {
+                    self.new_containers.insert(lv, kind);
+                }
+                self.new_kinds.push(Kind::Set);
+                PlannedOp::Run(RunOp::Set { key, value })
+            }
+            RawOp::Remove { key } => {
+                self.new_kinds.push(Kind::Remove);
+                PlannedOp::Run(RunOp::Remove { key })
+            }
             RawOp::Undo { targets } => {
                 let mut ops = Vec::with_capacity(n);
                 for &t in &targets[known..] {
-                    let target = self.resolve(t, first)?;
+                    let undone = self.resolve(t, first)?;
+                    if self.target_of(undone) != target {
+                        return Err(DecodeError::Invalid("an undo of something in another container"));
+                    }
+                    let target = undone;
                     let (op, kind) = match self.kind(target) {
                         Some(Kind::Delete) => (Op::Undelete { target }, Kind::Undelete),
                         Some(Kind::Move | Kind::Undo) => (Op::Undo { target }, Kind::Undo),
@@ -960,7 +1212,7 @@ impl<'a, T: Clone> Planner<'a, T> {
             let at = self.named(named)?;
             if at < lv && ok(at) { Ok(at) } else { Err(DecodeError::Invalid(what)) }
         };
-        let insert = |at: Lv| self.kind(at) == Some(Kind::Insert);
+        let insert = |at: Lv| self.kind(at) == Some(Kind::Insert) && self.target_of(at).is_none();
         let range = |at: Lv| {
             if at < self.log.len() {
                 matches!(self.log.run_of(at).op, RunOp::Aside(Aside::RangeAdd { .. }))
@@ -1003,13 +1255,22 @@ impl<'a, T: Clone> Planner<'a, T> {
                 comment: earlier(&c, &comment, not_comment)?,
                 pos,
             },
+            AsideJson::Repin { link, start, end } => Aside::Repin {
+                link: earlier(
+                    &link,
+                    &|at| comment(at) || range(at),
+                    "a re-pin of something not an earlier comment or range",
+                )?,
+                start: earlier(&start, &insert, "a re-pin's end that isn't an earlier insert")?,
+                end: earlier(&end, &insert, "a re-pin's end that isn't an earlier insert")?,
+            },
         })
     }
 
     /// The kind of event `lv`, in the log or planned.
     fn kind(&self, lv: Lv) -> Option<Kind> {
         if lv < self.log.len() {
-            Some(self.log.kind(lv))
+            Some(self.log.raw_kind(lv))
         } else {
             self.new_kinds.get(lv - self.log.len()).copied()
         }
@@ -1018,7 +1279,15 @@ impl<'a, T: Clone> Planner<'a, T> {
 
 /// A chunk as read: its agents' names, its runs, and what it carries
 /// beside them.
-type Parsed<T> = (Vec<String>, Vec<RawRun<T>>, ChunkExt);
+type Parsed<T> = (Vec<String>, Vec<RawRun<T>>, Vec<TableRef>, ChunkExt);
+
+/// A container table entry, as read: an event of the chunk by its place
+/// in it, or one from before.
+#[derive(Clone, Copy)]
+enum TableRef {
+    Chunk(usize),
+    Before { agent: usize, seq: u64 },
+}
 
 /// Reads a chunk's agents and runs. Mirrors
 /// [`encode_events`](OpLog::encode_events).
@@ -1031,8 +1300,63 @@ fn parse_chunk<T: Codec>(input: &mut &[u8]) -> Result<Parsed<T>, DecodeError> {
     for _ in 0..n {
         runs.push(get_run(input, &mut seqs)?);
     }
+    let table = if runs.iter().any(|r| r.target.is_some()) {
+        get_table(input)?
+    } else {
+        Vec::new()
+    };
     let side = ext::get_trailing(input, "bytes after the chunk")?;
-    Ok((names, runs, side))
+    Ok((names, runs, table, side))
+}
+
+/// Reads the container table (#69). Mirrors [`Writer::put_table_ref`].
+fn get_table(input: &mut &[u8]) -> Result<Vec<TableRef>, DecodeError> {
+    let n = get_usize(input)?;
+    let mut table = Vec::with_capacity(n.min(input.len()));
+    for _ in 0..n {
+        let v = get_usize(input)?;
+        table.push(if v & 1 == 0 {
+            TableRef::Chunk(v >> 1)
+        } else {
+            TableRef::Before {
+                agent: v >> 1,
+                seq: get_varint(input)?,
+            }
+        });
+    }
+    Ok(table)
+}
+
+/// Reads a value. Mirrors [`Writer::put_value`].
+fn get_value(input: &mut &[u8]) -> Result<RawValue, DecodeError> {
+    let tag = u8::decode(input)?;
+    let fixed = |input: &mut &[u8], n: usize| -> Result<Vec<u8>, DecodeError> {
+        if input.len() < n {
+            return Err(DecodeError::UnexpectedEnd);
+        }
+        let (bytes, rest) = input.split_at(n);
+        *input = rest;
+        Ok(bytes.to_vec())
+    };
+    Ok(RawValue::Value(match tag {
+        0 => Value::Null,
+        1 => Value::Bool(false),
+        2 => Value::Bool(true),
+        3 => Value::Int(i64::decode(input)?),
+        4 => Value::Float(f64::from_le_bytes(fixed(input, 8)?.try_into().expect("8 bytes"))),
+        5 => Value::Str(get_str(input)?.to_string()),
+        6 => {
+            let n = get_usize(input)?;
+            Value::Bytes(fixed(input, n)?)
+        }
+        7 => Value::Blob(fixed(input, 32)?.try_into().expect("32 bytes")),
+        8 => return Ok(RawValue::Ref(get_ref(input)?)),
+        9 => Value::New(
+            ContainerKind::from_code(get_varint(input)?)
+                .ok_or(DecodeError::Invalid("a container kind this version doesn't know"))?,
+        ),
+        _ => return Err(DecodeError::Invalid("a value kind this version doesn't know")),
+    }))
 }
 
 /// A chunk as JSON, for reading by people: each run with its agent, seq,
@@ -1042,7 +1366,7 @@ pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
     mut body: &[u8],
 ) -> Result<serde_json::Value, DecodeError> {
     use serde_json::{Value, json};
-    let (names, runs, side) = parse_chunk::<T>(&mut body)?;
+    let (names, runs, table, side) = parse_chunk::<T>(&mut body)?;
     let name = |agent: usize| {
         names
             .get(agent)
@@ -1051,6 +1375,11 @@ pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
     };
     // Each event of the chunk so far, as (agent, seq), for back references.
     let mut events: Vec<(usize, u64)> = Vec::new();
+    // And all of them, for the container table, which names any.
+    let all_events: Vec<(usize, u64)> = runs
+        .iter()
+        .flat_map(|run| (0..run.len() as u64).map(move |k| (run.agent, run.seq + k)))
+        .collect();
     let mut out = Vec::new();
     for run in &runs {
         let first = events.len();
@@ -1085,8 +1414,26 @@ pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
                 json!({"copy": {"pos": pos, "count": len, "sources": sources}})
             }
             RawOp::Aside(aside) => json!({"aside": aside}),
+            RawOp::Set { key, value } => json!({"set": {"key": key, "value": match value {
+                RawValue::Ref(r) => json!({"ref": spell(r)?}),
+                RawValue::Value(v) => value_json(v),
+            }}}),
+            RawOp::Remove { key } => json!({"remove": {"key": key}}),
         };
-        out.push(json!({"agent": name(run.agent)?, "seq": run.seq, "parents": parents, "op": op}));
+        let mut run_json = json!({"agent": name(run.agent)?, "seq": run.seq, "parents": parents, "op": op});
+        if let Some(t) = run.target {
+            run_json["target"] = match table.get(t) {
+                Some(TableRef::Chunk(k)) => {
+                    let &(agent, seq) = all_events
+                        .get(*k)
+                        .ok_or(DecodeError::Invalid("a container table entry past the chunk"))?;
+                    json!({"agent": name(agent)?, "seq": seq})
+                }
+                Some(&TableRef::Before { agent, seq }) => json!({"agent": name(agent)?, "seq": seq}),
+                None => return Err(DecodeError::Invalid("a target past the container table")),
+            };
+        }
+        out.push(run_json);
         events.extend((0..run.len() as u64).map(|k| (run.agent, run.seq + k)));
     }
     let mut chunk = json!({"agents": names, "runs": out});
@@ -1094,6 +1441,22 @@ pub(crate) fn dump_chunk<T: Codec + serde::Serialize>(
         chunk["extension"] = serde_json::to_value(&side).expect("side data is JSON");
     }
     Ok(chunk)
+}
+
+/// A value as JSON, for reading by people.
+fn value_json(value: &Value) -> serde_json::Value {
+    use serde_json::json;
+    match value {
+        Value::Null => json!(null),
+        Value::Bool(b) => json!(b),
+        Value::Int(n) => json!(n),
+        Value::Float(f) => json!({"float": f}),
+        Value::Str(s) => json!(s),
+        Value::Bytes(b) => json!({"bytes": b}),
+        Value::Blob(h) => json!({"blob": h.iter().map(|b| format!("{b:02x}")).collect::<String>()}),
+        Value::Ref(lv) => json!({"ref": lv}),
+        Value::New(kind) => json!({"new": format!("{kind:?}").to_lowercase()}),
+    }
 }
 
 /// Items as JSON: text as one string, anything else as a list.
@@ -1151,11 +1514,12 @@ fn get_run<T: Codec>(input: &mut &[u8], seqs: &mut Seqs) -> Result<RawRun<T>, De
     let agent = get_usize(input)?;
     let seq = seqs.get(input, agent)?;
     let parents = get_refs(input)?;
-    let op = get_op(input)?;
+    let (target, op) = get_op(input)?;
     let run = RawRun {
         agent,
         seq,
         parents,
+        target,
         op,
     };
     if run.len() == 0 {
@@ -1170,12 +1534,10 @@ fn get_run<T: Codec>(input: &mut &[u8], seqs: &mut Seqs) -> Result<RawRun<T>, De
 
 /// Reads one run's op: its tag, its target if any, then its fields.
 /// Mirrors [`Writer::put_op`].
-fn get_op<T: Codec>(input: &mut &[u8]) -> Result<RawOp<T>, DecodeError> {
+fn get_op<T: Codec>(input: &mut &[u8]) -> Result<(Option<usize>, RawOp<T>), DecodeError> {
     let tag = get_varint(input)?;
-    if tag & 1 == 1 {
-        get_target(input)?;
-    }
-    Ok(match tag >> 1 {
+    let target = if tag & 1 == 1 { Some(get_target(input)?) } else { None };
+    Ok((target, match tag >> 1 {
         INSERT => {
             let pos = get_usize(input)?;
             let len = get_usize(input)?;
@@ -1217,21 +1579,28 @@ fn get_op<T: Codec>(input: &mut &[u8]) -> Result<RawOp<T>, DecodeError> {
             RawOp::Copy { pos, len, sources }
         }
         ASIDE => RawOp::Aside(ext::get_json(input)?),
+        SET => RawOp::Set {
+            key: get_str(input)?.to_string(),
+            value: get_value(input)?,
+        },
+        REMOVE => RawOp::Remove {
+            key: get_str(input)?.to_string(),
+        },
         _ => {
             return Err(DecodeError::Invalid(
                 "an event kind this version doesn't know",
             ));
         }
-    })
+    }))
 }
 
-/// Reads a run's target. This version knows only the text, which is
-/// written as no target, so every target is refused.
-fn get_target(input: &mut &[u8]) -> Result<(), DecodeError> {
-    Err(match get_varint(input)? {
-        0 => DecodeError::Invalid("a target of 0, which is written as none"),
-        _ => DecodeError::Invalid("a structure this version doesn't know"),
-    })
+/// Reads a run's target: an index into the chunk's container table, plus
+/// one (#69), checked once the table's read.
+fn get_target(input: &mut &[u8]) -> Result<usize, DecodeError> {
+    match get_usize(input)? {
+        0 => Err(DecodeError::Invalid("a target of 0, which is written as none")),
+        t => Ok(t - 1),
+    }
 }
 
 /// Reads a count, then that many references.
@@ -1283,16 +1652,22 @@ mod tests {
         assert_eq!(log.decode_chunk(&bytes), Ok(1));
     }
 
+    /// A run with a target (#69) needs the container table after the runs,
+    /// and a target in it that made a container. (Versions before #69
+    /// refused any target, so they refuse chunks with containers cleanly.)
     #[test]
-    fn a_run_editing_another_structure_is_refused() {
+    fn a_run_editing_another_structure_needs_a_container() {
         let mut bytes = one_insert();
         bytes[TAG] = 1; // insert, with a target
-        bytes.insert(TAG + 1, 5);
+        bytes.insert(TAG + 1, 1);
         let mut log = OpLog::<char>::new();
+        assert_eq!(log.decode_chunk(&bytes), Err(DecodeError::UnexpectedEnd), "no table");
+        // A table naming the insert itself: not an earlier container.
+        bytes.extend([1, 0]);
         assert_eq!(
             log.decode_chunk(&bytes),
             Err(DecodeError::Invalid(
-                "a structure this version doesn't know"
+                "a target that isn't an earlier container its run saw"
             ))
         );
         assert_eq!(log.len(), 0);

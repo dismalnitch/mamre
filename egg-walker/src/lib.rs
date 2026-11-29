@@ -24,6 +24,13 @@
 //! ([`Accountant::follow`]). Range moves that keep identity
 //! ([`OpLog::add_move`]) are research, off the path to shipping.
 //!
+//! A document's log holds more than its text (#69): a root map beside the
+//! root text, and containers made by writing a new one to a map, each a
+//! text or a map of its own ([`OpLog::add_set`], [`OpLog::text_in`],
+//! [`OpLog::container_log`]). They share the one log: one order, one sync,
+//! one file and one undo history, with steps that span them. A map's key
+//! takes its latest write, and reports the ones it beat ([`Written`]).
+//!
 //! - [`OpLog`]: every event a replica knows, and syncing them between logs.
 //! - [`OpLog::changes`]: the walk, from one version to another.
 //! - [`Identities`]: kept beside a replica's document, which insert each item
@@ -72,6 +79,7 @@ mod follow;
 pub mod file;
 mod ids;
 mod key;
+mod map;
 mod merge;
 mod oplog;
 mod order;
@@ -87,14 +95,17 @@ pub mod runs;
 mod simple;
 pub mod sync;
 mod undo;
+mod value;
 mod walk;
 
 pub use accountant::Accountant;
 pub use anchors::Anchors;
 pub use comments::Comment;
-pub use follow::Follow;
+pub use follow::{Follow, Pin, Touch, Touched};
 pub use ids::Identities;
+pub use map::Written;
 pub use oplog::{AgentId, Aside, CommentState, Copied, Event, Lv, Op, OpLog};
 pub use outline::{Ambiguity, Next, Policies, Policy, Resolution, Section, Start};
 pub use ranges::AuthorRange;
+pub use value::{ContainerKind, Value};
 pub use walk::{Change, Sequence};
