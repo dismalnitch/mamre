@@ -73,6 +73,10 @@ pub(crate) struct ChunkExt {
     /// the events that end its steps, in order.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) steps: BTreeMap<String, Vec<u64>>,
+    /// The names of steps whose ends the chunk carries (#84): for each
+    /// agent, by name, each end's step's name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) labels: BTreeMap<String, BTreeMap<u64, String>>,
 }
 
 impl ChunkExt {

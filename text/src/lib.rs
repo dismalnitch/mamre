@@ -152,6 +152,15 @@ pub struct Section {
     pub start: mamre_egg_walker::Start,
 }
 
+/// A step in the history (#84): one undo's worth of edits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// Who made it, by writer name.
+    pub writer: String,
+    /// The name the app gave it, if any.
+    pub name: Option<String>,
+}
+
 /// What came of a message.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use = "it says what changed, to redraw, and holds the reply to send back"]
@@ -747,6 +756,56 @@ impl<M: Measure> Text<M> {
         self.log.in_group(self.me)
     }
 
+    /// Starts a group, as [`begin_group`](Self::begin_group) does, whose
+    /// step is named `name` (#84): plain text, as the app says it ("Add
+    /// highlight"). The name is saved and sent with the step, the same on
+    /// every replica, and never changes.
+    pub fn begin_group_named(&mut self, name: &str) {
+        self.begin_group();
+        self.name_step(name);
+    }
+
+    /// Names the step the open group makes (see
+    /// [`begin_group_named`](Self::begin_group_named)). Naming it again
+    /// before the group ends replaces the name. A step with nothing in it
+    /// takes no name.
+    ///
+    /// # Panics
+    ///
+    /// Outside a group.
+    pub fn name_step(&mut self, name: &str) {
+        assert!(self.in_group(), "a step is named inside its group");
+        self.log.name_step(self.me, name);
+    }
+
+    /// The name of the step [`undo`](Self::undo) would undo next, if it
+    /// has one: for an undo menu's "Undo Add highlight".
+    pub fn undo_name(&self) -> Option<String> {
+        let seqs = self.books.next_undo(&self.log, self.me)?;
+        Some(self.log.step_name(self.me, seqs.end - 1)?.to_string())
+    }
+
+    /// The name of the step [`redo`](Self::redo) would redo next, if it
+    /// has one.
+    pub fn redo_name(&self) -> Option<String> {
+        let seqs = self.books.next_redo(&self.log, self.me)?;
+        Some(self.log.step_name(self.me, seqs.end - 1)?.to_string())
+    }
+
+    /// Every whole step in the history, every writer's, in the order this
+    /// replica has them: who made it, and its name if it has one (#84).
+    /// An undo or a redo is a step of its own, with no name.
+    pub fn history(&self) -> Vec<Step> {
+        self.log
+            .step_history()
+            .into_iter()
+            .map(|(agent, _, name)| Step {
+                writer: self.log.agent_name(agent).to_string(),
+                name: name.map(str::to_string),
+            })
+            .collect()
+    }
+
     /// Undoes this writer's latest step that isn't undone: the edits that
     /// do it, or `None` if there's nothing to undo. Only the step's own
     /// effects are reversed: what other writers did in the same text at
@@ -1295,7 +1354,11 @@ impl<M: Measure> Text<M> {
         let mut out = Received::default();
         match message {
             Message::Summary(theirs) => {
-                let missing = self.log.missing(&theirs);
+                let mut missing = self.log.missing(&theirs);
+                // And each writer's last step end, which nothing else
+                // would bring if its message was lost (#84).
+                missing.extend(self.log.repairs(&theirs));
+                missing.sort_by_key(|s| s.start);
                 if !missing.is_empty() {
                     let mut chunk = Vec::new();
                     self.log.encode_events(&missing, &mut chunk);

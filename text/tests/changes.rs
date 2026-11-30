@@ -600,7 +600,9 @@ proptest! {
                         r.take(&c);
                         made(&mut wire, w, &c);
                     } else {
-                        r.t.begin_group();
+                        // Named (#84): every replica ends with the same names.
+                        let n = r.t.history().len();
+                        r.t.begin_group_named(&format!("step {n}"));
                     }
                 }
                 Act::Undo(w) | Act::Redo(w) => {
@@ -674,5 +676,12 @@ proptest! {
         }
         prop_assert_eq!(render(&rs[0].t), render(&rs[1].t));
         prop_assert_eq!(render(&rs[0].t), render(&rs[2].t));
+        let steps = |t: &Text| {
+            let mut s: Vec<_> = t.history().into_iter().map(|s| (s.writer, s.name)).collect();
+            s.sort();
+            s
+        };
+        prop_assert_eq!(steps(&rs[0].t), steps(&rs[1].t));
+        prop_assert_eq!(steps(&rs[0].t), steps(&rs[2].t));
     }
 }

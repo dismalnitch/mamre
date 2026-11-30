@@ -129,6 +129,34 @@ impl Accountant {
         Some(version)
     }
 
+    /// The step [`make_undo`](Self::make_undo) would undo next for
+    /// `agent`, as a range of its seqs, without undoing it: for an undo
+    /// menu's "Undo Add highlight" (#84). Its open step, if any, isn't one
+    /// yet.
+    pub fn next_undo<T: Clone>(&self, log: &OpLog<T>, agent: AgentId) -> Option<Range<u64>> {
+        let empty = History::default();
+        let h = self.history.get(&agent).unwrap_or(&empty);
+        log.steps(agent).into_iter().rev().find(|s| {
+            s.start >= h.floor
+                && !h.undone.contains_key(&s.start)
+                && !h.undos.contains(&s.start)
+                && !h.retired.contains(&s.start)
+        })
+    }
+
+    /// The step [`make_redo`](Self::make_redo) would redo next for
+    /// `agent`, as a range of its seqs: the step an undo undid, not the
+    /// undo. `None` if there's nothing to redo, as after a new edit.
+    pub fn next_redo<T: Clone>(&self, log: &OpLog<T>, agent: AgentId) -> Option<Range<u64>> {
+        let h = self.history.get(&agent)?;
+        let steps = log.steps(agent);
+        if steps.iter().any(|s| s.start >= h.seen) {
+            return None;
+        }
+        let start = *h.redo.last()?;
+        steps.into_iter().find(|s| s.start == start)
+    }
+
     /// Starts `agent`'s undo here: none of its steps so far is undone.
     /// For a log opened from a file: the stacks weren't saved, so which
     /// of its steps were undos, or are undone, isn't known, and undoing

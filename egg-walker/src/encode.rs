@@ -64,6 +64,10 @@
 //!             agent's events in the chunk, and the one just before them
 //!             (a step left open by the last save, closed since). An
 //!             agent's events after its last end are an open step.
+//!             "labels" (#84): for each agent, by name, the names of the
+//!             steps whose ends "steps" carries, by end seq: plain text,
+//!             set when the step was made; a name already held never
+//!             changes. Older readers ignore it.
 //! target    = varint, never 0: an index into the chunk's container table,
 //!             plus one (#69). With no target, a run edits the document's
 //!             root that suits its op: the root text (ops 0–6), or the root
@@ -332,7 +336,19 @@ impl<T: Clone + Codec> OpLog<T> {
             }
         }
         let steps = self.chunk_steps(&pieces, &agents);
-        let side = ChunkExt { steps };
+        // Each carried end's name (#84), beside it.
+        let names = steps
+            .iter()
+            .filter_map(|(agent, ends)| {
+                let id = self.agent_by_name(agent).expect("a named agent");
+                let named: BTreeMap<u64, String> = ends
+                    .iter()
+                    .filter_map(|&e| Some((e, self.step_name(id, e)?.to_string())))
+                    .collect();
+                (!named.is_empty()).then(|| (agent.clone(), named))
+            })
+            .collect();
+        let side = ChunkExt { steps, labels: names };
         if !side.is_empty() {
             ext::put_json(out, &side);
         }
@@ -502,6 +518,21 @@ impl<T: Clone + Codec> OpLog<T> {
         let input = &mut bytes;
         let (names, runs, table, side) = parse_chunk::<T>(input)?;
         let steps = get_steps(&side, &names)?;
+        // A name (#84) is for a step end the chunk carries.
+        let mut labels: Vec<(usize, u64, String)> = Vec::new();
+        for (agent, named) in &side.labels {
+            let a = names
+                .iter()
+                .position(|n| n == agent)
+                .ok_or(DecodeError::Invalid("a step's name for an agent the chunk doesn't name"))?;
+            let ends = steps.iter().find(|(x, _)| *x == a).map(|(_, e)| e.as_slice()).unwrap_or(&[]);
+            for (&end, name) in named {
+                if !ends.contains(&end) {
+                    return Err(DecodeError::Invalid("a step's name for an end the chunk doesn't carry"));
+                }
+                labels.push((a, end, name.clone()));
+            }
+        }
         let mut planner = Planner::new(self, &names, table);
         let mut planned = Vec::new();
         for run in runs {
@@ -520,6 +551,11 @@ impl<T: Clone + Codec> OpLog<T> {
         for (agent, ends) in steps {
             let id = self.agent(&names[agent]);
             self.step_ends[id.index()].extend(ends);
+        }
+        for (agent, end, name) in labels {
+            let id = self.agent(&names[agent]);
+            // Set when the step was made, never changed: the first wins.
+            self.step_names[id.index()].entry(end).or_insert(name);
         }
         Ok(added)
     }

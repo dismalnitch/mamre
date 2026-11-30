@@ -124,6 +124,29 @@ impl<T> OpLog<T> {
         }
     }
 
+    /// What to send a replica with `theirs` besides what it's missing, so
+    /// it learns where steps end (#14) and their names (#84): each
+    /// writer's last event, when it ends a step and the replica has every
+    /// event of that writer. A step's end is only sent with its events and
+    /// with the next chunk of that writer's, so the last end can be missed
+    /// (a lost message), and saying hello wouldn't bring it, as nothing's
+    /// missing.
+    pub fn repairs(&self, theirs: &Summary) -> Vec<Range<Lv>> {
+        let mut out: Vec<Range<Lv>> = Vec::new();
+        for (a, name) in self.agents.iter().enumerate() {
+            let n = self.next_seq[a];
+            if n == 0 || theirs.count(name) != n || self.step_ends[a].last() != Some(&(n - 1)) {
+                continue;
+            }
+            let (&first, &(lv, len)) = self.spans[a].range(..n).next_back().expect("an agent's events");
+            let last = lv + (n - 1 - first) as usize;
+            debug_assert!(n - 1 < first + len as u64);
+            out.push(last..last + 1);
+        }
+        out.sort_by_key(|s| s.start);
+        out
+    }
+
     /// The events this log has that a replica with `theirs` doesn't, as
     /// sorted spans of this log's numbering: what to send it.
     pub fn missing(&self, theirs: &Summary) -> Vec<Range<Lv>> {
