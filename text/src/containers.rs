@@ -45,6 +45,29 @@ pub enum Held {
     Map(MapId),
 }
 
+/// A key's latest write, who made it, and the writes made at the same
+/// time that it beat (#70): what lets an editor say "Kat also set this".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// What the key holds: `None` if the write removed it.
+    pub value: Option<Held>,
+    /// Who wrote it, by writer name.
+    pub writer: String,
+    /// The writes it beat that its writer hadn't seen, latest first. A
+    /// write a writer made after seeing another replaced it, so it isn't
+    /// here.
+    pub also: Vec<Also>,
+}
+
+/// A write to a key that lost to one made at the same time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Also {
+    pub writer: String,
+    /// What it set: `None` if it removed the key. A text or map it made
+    /// is still there under its id, with whatever was put in it.
+    pub value: Option<Held>,
+}
+
 /// What an edit, a merge or an undo changed, and for one made here, what
 /// to send (#83). Nothing changes on its own: every change comes back as
 /// one of these, from the call that made it.
@@ -182,7 +205,7 @@ impl<M: Measure> Text<M> {
     /// Runs `f`, which makes events in the log, as a step (see
     /// [`stepped`](Self::stepped)): the root text and the containers
     /// caught up with them, and what changed.
-    fn written<R>(
+    fn write<R>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<(R, Vec<Lv>), TextError>,
     ) -> Result<(R, Changes), TextError> {
@@ -229,7 +252,7 @@ impl<M: Measure> Text<M> {
             return Err(TextError::NotAPlainValue);
         }
         self.check_map(map)?;
-        self.written(|t| {
+        self.write(|t| {
             Ok((
                 (),
                 t.log.add_set(map.0, t.me, t.books.version(), key, value),
@@ -244,7 +267,7 @@ impl<M: Measure> Text<M> {
     /// its text, under its id.
     pub fn set_text(&mut self, map: MapId, key: &str) -> Result<(TextId, Changes), TextError> {
         self.check_map(map)?;
-        self.written(|t| {
+        self.write(|t| {
             let v = t.log.add_set(
                 map.0,
                 t.me,
@@ -260,7 +283,7 @@ impl<M: Measure> Text<M> {
     /// [`set_text`](Self::set_text).
     pub fn set_map(&mut self, map: MapId, key: &str) -> Result<(MapId, Changes), TextError> {
         self.check_map(map)?;
-        self.written(|t| {
+        self.write(|t| {
             let v = t.log.add_set(
                 map.0,
                 t.me,
@@ -279,7 +302,7 @@ impl<M: Measure> Text<M> {
         if self.get(map, key).is_none() {
             return Ok(Changes::default());
         }
-        self.written(|t| Ok(((), t.log.add_remove(map.0, t.me, t.books.version(), key))))
+        self.write(|t| Ok(((), t.log.add_remove(map.0, t.me, t.books.version(), key))))
             .map(|(_, c)| c)
     }
 
@@ -290,6 +313,31 @@ impl<M: Measure> Text<M> {
             .map_writes(map.0, self.books.version())
             .remove(key)?;
         Some(self.held(w.value?, w.by))
+    }
+
+    /// `key`'s latest write in `map`, with who made it and the writes made
+    /// at the same time that it beat: `None` if the key was never written.
+    /// Every replica that has seen the same writes says the same.
+    pub fn written(&self, map: MapId, key: &str) -> Option<Written> {
+        let w = self.log.map_writes(map.0, self.books.version()).remove(key)?;
+        let one = |lv: Lv| {
+            let writer = self.log.agent_name(self.log.event(lv).agent).to_string();
+            let value = self.log.write(lv).and_then(|(_, _, v)| v.cloned());
+            (writer, value.map(|v| self.held(v, lv)))
+        };
+        let (writer, _) = one(w.by);
+        Some(Written {
+            value: w.value.map(|v| self.held(v, w.by)),
+            writer,
+            also: w
+                .also
+                .into_iter()
+                .map(|lv| {
+                    let (writer, value) = one(lv);
+                    Also { writer, value }
+                })
+                .collect(),
+        })
     }
 
     /// Every key `map` holds something under, in order, with what.
@@ -313,7 +361,7 @@ impl<M: Measure> Text<M> {
         let inner = self.inner(text)?;
         check_at(&inner.rope, at)?;
         let pos = inner.rope.offset_to_char(at);
-        self.written(|t| {
+        self.write(|t| {
             let v = t.log.add_insert_in(
                 text.0,
                 t.me,
@@ -334,7 +382,7 @@ impl<M: Measure> Text<M> {
             return Ok(Changes::default());
         }
         let chars = inner.rope.offset_to_char(range.start)..inner.rope.offset_to_char(range.end);
-        self.written(|t| {
+        self.write(|t| {
             Ok((
                 (),
                 t.log.add_delete_in(text.0, t.me, t.books.version(), chars),
