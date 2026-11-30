@@ -29,7 +29,7 @@ fn book() -> String {
 fn main() {
     let text = book();
     let mut t = Text::new("bench");
-    t.insert(0, &text).unwrap();
+    let _ = t.insert(0, &text).unwrap();
     // Edited elsewhere: a word in three paragraphs, a new paragraph, and
     // chapter 10 moved to the end.
     let mut edited = text
@@ -47,7 +47,7 @@ fn main() {
     edited.replace_range(ch10..ch11, "");
     edited.push_str(&chapter);
     let start = Instant::now();
-    let edits = t.reconcile(&edited);
+    let edits = t.reconcile(&edited).edits;
     let took = start.elapsed();
     assert_eq!(t.to_string(), edited);
     // A move is a delete and then an insert of as much text, hinted as

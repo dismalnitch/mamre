@@ -39,23 +39,23 @@ impl Replica {
 
     fn type_(&mut self, at: usize, text: &str) {
         let e = self.text.insert(at, text).unwrap();
-        self.apply(e);
+        self.apply(e.edits);
     }
 
     fn move_text(&mut self, range: std::ops::Range<usize>, to: usize) -> Vec<Edit> {
         let e = self.text.move_text(range, to).unwrap();
-        self.apply(e.clone());
-        e
+        self.apply(e.clone().edits);
+        e.edits
     }
 
     fn undo(&mut self) {
         let e = self.text.undo().expect("something to undo");
-        self.apply(e);
+        self.apply(e.edits);
     }
 
     fn redo(&mut self) {
         let e = self.text.redo().expect("something to redo");
-        self.apply(e);
+        self.apply(e.edits);
     }
 }
 
@@ -69,12 +69,12 @@ fn sync(a: &mut Replica, b: &mut Replica) {
         for m in std::mem::take(&mut to_b) {
             let got = b.text.receive(&m).unwrap();
             to_a.extend(got.reply);
-            b.apply(got.edits);
+            b.apply(got.changes.edits);
         }
         for m in std::mem::take(&mut to_a) {
             let got = a.text.receive(&m).unwrap();
             to_b.extend(got.reply);
-            a.apply(got.edits);
+            a.apply(got.changes.edits);
         }
     }
     panic!("they kept talking");
@@ -142,7 +142,7 @@ fn typing_and_deleting_are_no_moves() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
     a.type_(0, "one two three");
     let e = a.text.delete(4..8).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     a.type_(0, "two ");
     sync(&mut a, &mut b);
     a.undo();
@@ -171,9 +171,9 @@ fn a_moved_section_is_hinted() {
     let mut a = Replica::new("a");
     a.type_(0, "Title\nbody\nEnd\n");
     let (end, e) = a.text.mark_section(11, 1).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     let e = a.text.move_section(end, 0).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     assert_eq!(a.editor, "End\nTitle\nbody\n");
     assert_eq!(a.moved, [(15, "End\n".to_string())]);
 }
@@ -271,16 +271,16 @@ fn a_moved_section_keeps_its_id_and_its_kind() {
     let (mut a, mut b) = (Replica::new("a"), Replica::new("b"));
     a.type_(0, "\nIntro\nbody\nLater\nmore\n");
     let (intro, e) = a.text.set_kind(1, Kind::Heading(1)).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     let (later, e) = a.text.set_kind(12, Kind::Heading(1)).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     let (quote, e) = a.text.set_kind(18, Kind::Quote).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     sync(&mut a, &mut b);
     // "Later" runs from the break before it to the end.
     assert_eq!(a.text.section_range(later), Some(11..23));
     let e = a.text.move_section(later, 0).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     sync(&mut a, &mut b);
     for r in [&a, &b] {
         assert_eq!(r.editor, "\nLater\nmore\n\nIntro\nbody");
@@ -303,9 +303,9 @@ fn a_move_survives_a_save() {
     let mut a = Replica::new("a");
     a.type_(0, "Title\nbody\nEnd\n");
     let (end, e) = a.text.mark_section(11, 1).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     let e = a.text.move_section(end, 0).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     let mut file = Vec::new();
     a.text.save(&mut file);
     let again = Text::open("a", &file).unwrap();

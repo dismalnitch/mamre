@@ -1,7 +1,7 @@
 //! Two writers on one document, talking in messages: the whole interface
 //! in a page. `cargo run -p mamre-text --example two_writers`.
 
-use mamre_text::{Edit, Text};
+use mamre_text::{Changes, Edit, MapId, Text, Value};
 
 /// Carries messages between two replicas until neither has more to say,
 /// printing what each editor is told.
@@ -11,12 +11,12 @@ fn talk(a: &mut Text, b: &mut Text) {
     while !to_a.is_empty() || !to_b.is_empty() {
         for m in std::mem::take(&mut to_b) {
             let got = b.receive(&m).expect("a good message");
-            report("b", &got.edits);
+            report("b", &got.changes.edits);
             to_a.extend(got.reply);
         }
         for m in std::mem::take(&mut to_a) {
             let got = a.receive(&m).expect("a good message");
-            report("a", &got.edits);
+            report("a", &got.changes.edits);
             to_b.extend(got.reply);
         }
     }
@@ -28,12 +28,23 @@ fn report(who: &str, edits: &[Edit]) {
     }
 }
 
+/// Hands what one replica just made to the other, as a relay would.
+fn send(made: Changes, to: &mut Text, who: &str) {
+    let got = to.receive(&made.send.expect("something new")).expect("a good message");
+    report(who, &got.changes.edits);
+    for (map, keys) in &got.changes.maps {
+        println!("  {who}'s editor: keys {keys:?} of {map:?} were written");
+    }
+}
+
 fn main() {
     let mut ana = Text::new("ana@laptop");
     let mut bo = Text::new("bo@tablet");
 
+    // Before they've met, what each edit returns can go nowhere: saying
+    // hello brings it over.
     let draft = "Chapter one\nIt was a dark night.\nChapter two\nThe end.\n";
-    ana.insert(0, draft).unwrap();
+    let _ = ana.insert(0, draft).unwrap();
     let (one, _) = ana.mark_section(0, 1).unwrap();
     let (two, _) = ana
         .mark_section(draft.find("Chapter two").unwrap(), 1)
@@ -46,10 +57,19 @@ fn main() {
     let dark = draft.find("dark").unwrap() + "dark".len();
     let caret = ana.anchor(dark).unwrap();
     let two_there = bo.sections()[1].id;
-    bo.move_section(two_there, 0).unwrap();
-    ana.insert(dark, " and stormy").unwrap();
-    println!("\nbo swaps the chapters while ana types; they meet:");
-    talk(&mut ana, &mut bo);
+    let moved = bo.move_section(two_there, 0).unwrap();
+    let typed = ana.insert(dark, " and stormy").unwrap();
+    println!("\nbo swaps the chapters while ana types; each sends what it made:");
+    send(moved, &mut ana, "a");
+    send(typed, &mut bo, "b");
+
+    // Beside the text, every document has a map.
+    let titled = bo
+        .set(MapId::ROOT, "title", Value::Str("A dark night".into()))
+        .unwrap();
+    println!("\nbo gives it a title:");
+    send(titled, &mut ana, "a");
+    println!("  ana reads the title: {:?}", ana.get(MapId::ROOT, "title"));
 
     println!("\nboth now read:\n{ana}");
     assert_eq!(ana.to_string(), bo.to_string());

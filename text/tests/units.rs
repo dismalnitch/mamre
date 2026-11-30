@@ -163,26 +163,26 @@ proptest! {
             let touched = match act {
                 Act::Insert(r, p, t) => {
                     let at = *p.get(&boundaries(&rs[r].to_string()));
-                    rs[r].insert(at, &t).unwrap();
+                    let _ = rs[r].insert(at, &t).unwrap();
                     r
                 }
                 Act::Delete(r, a, b) => {
                     let bs = boundaries(&rs[r].to_string());
                     let (a, b) = (*a.get(&bs), *b.get(&bs));
-                    rs[r].delete(a.min(b)..a.max(b)).unwrap();
+                    let _ = rs[r].delete(a.min(b)..a.max(b)).unwrap();
                     r
                 }
                 Act::Move(r, a, b, t) => {
                     let bs = boundaries(&rs[r].to_string());
                     let (a, b, t) = (*a.get(&bs), *b.get(&bs), *t.get(&bs));
-                    rs[r].move_text(a.min(b)..a.max(b), t).unwrap();
+                    let _ = rs[r].move_text(a.min(b)..a.max(b), t).unwrap();
                     r
                 }
                 Act::Mark(r, p, level) => {
                     let bs = boundaries(&rs[r].to_string());
                     if bs.len() > 1 {
                         let at = *p.get(&bs[..bs.len() - 1]);
-                        rs[r].mark_section(at, level).unwrap();
+                        let _ = rs[r].mark_section(at, level).unwrap();
                     }
                     r
                 }
@@ -199,7 +199,7 @@ proptest! {
 #[test]
 fn a_chapter_word_count() {
     let mut t: Text<Units> = Text::with_measure("me");
-    t.insert(
+    let _ = t.insert(
         0,
         "One\nthe first words. More here.\nTwo\nsecond chapter, four words\n",
     )

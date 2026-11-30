@@ -7,7 +7,7 @@ use proptest::prelude::*;
 
 fn text(s: &str) -> Text {
     let mut t = Text::new("me");
-    t.insert(0, s).unwrap();
+    let _ = t.insert(0, s).unwrap();
     t
 }
 
@@ -19,7 +19,7 @@ fn edits_at_the_ends_keep_the_middle() {
     let (sec, _) = t
         .mark_section(t.to_string().find("Middle").unwrap(), 1)
         .unwrap();
-    t.reconcile("A new first line\nIntro\nMiddle para\nEnd, changed\n");
+    let _ = t.reconcile("A new first line\nIntro\nMiddle para\nEnd, changed\n");
     assert_eq!(
         t.to_string(),
         "A new first line\nIntro\nMiddle para\nEnd, changed\n"
@@ -38,7 +38,7 @@ fn a_moved_paragraph_keeps_who_it_is() {
         .mark_section(t.to_string().find("Two").unwrap(), 1)
         .unwrap();
     let a = t.anchor(t.to_string().find("moves").unwrap()).unwrap();
-    let edits = t.reconcile("One.\nThree.\nFour.\nTwo, which moves.\n");
+    let edits = t.reconcile("One.\nThree.\nFour.\nTwo, which moves.\n").edits;
     assert_eq!(t.to_string(), "One.\nThree.\nFour.\nTwo, which moves.\n");
     // A move is a delete and an insert of the same text (#68), nothing
     // retyped, hinted as a move, and what's on what moved goes along.
@@ -57,7 +57,7 @@ fn repeated_paragraphs_are_pinned_by_their_neighbours() {
     // An anchor in the second "same".
     let second = t.to_string().rfind("same").unwrap() + 2;
     let a = t.anchor(second).unwrap();
-    t.reconcile("A\nsame\nB\nsame\nnew\nC\n");
+    let _ = t.reconcile("A\nsame\nB\nsame\nnew\nC\n");
     assert_eq!(t.to_string(), "A\nsame\nB\nsame\nnew\nC\n");
     assert_eq!(
         t.position(&a),
@@ -69,7 +69,7 @@ fn repeated_paragraphs_are_pinned_by_their_neighbours() {
 fn a_typo_fixed_inside_a_paragraph_keeps_the_rest() {
     let mut t = text("It was teh best of times.\n");
     let a = t.anchor(t.to_string().find("best").unwrap()).unwrap();
-    let edits = t.reconcile("It was the best of times.\n");
+    let edits = t.reconcile("It was the best of times.\n").edits;
     assert_eq!(t.to_string(), "It was the best of times.\n");
     assert_eq!(t.position(&a), Some(t.to_string().find("best").unwrap()));
     // A character or two, not the line.
@@ -87,7 +87,7 @@ fn a_typo_fixed_inside_a_paragraph_keeps_the_rest() {
 fn a_whole_file_replaced_keeps_nothing() {
     let mut t = text("all of\nthis\n");
     let (sec, _) = t.mark_section(0, 1).unwrap();
-    t.reconcile("something\nelse entirely\n");
+    let _ = t.reconcile("something\nelse entirely\n");
     assert_eq!(t.to_string(), "something\nelse entirely\n");
     // No heading is kept. Its section stays, headless, at its place (#19).
     let left: Vec<_> = t.sections().into_iter().filter(|s| s.id == sec).collect();
@@ -103,7 +103,7 @@ fn reopening_a_file_edited_elsewhere() {
     // Another tool edits the plain text.
     let edited = "# Title\nsecond paragraph\nfirst paragraph, longer now\n";
     let mut back = Text::open("me", &file).unwrap();
-    back.reconcile(edited);
+    let _ = back.reconcile(edited);
     assert_eq!(back.to_string(), edited);
     assert_eq!(back.sections()[0].id, title);
 }
@@ -196,7 +196,7 @@ proptest! {
             anchors.push((l.to_string(), t.anchor(at).unwrap()));
             at += l.len();
         }
-        t.reconcile(&new);
+        let _ = t.reconcile(&new);
         prop_assert_eq!(t.to_string(), new.clone());
         // An untouched line unique on both sides: its anchor is at its start.
         let count = |s: &str, l: &str| s.split_inclusive('\n').filter(|x| *x == l).count();

@@ -1,0 +1,345 @@
+//! The document beyond its text (#69, #70): a root map beside the text,
+//! and texts and maps of their own, each made by a map key, edited in the
+//! same history and the same steps as the text.
+//!
+//! And what every edit, merge and undo returns (#83): [`Changes`], what it
+//! changed (the text's [`Edit`]s, each other text's, the maps' keys) and,
+//! for an edit made here, the message that brings other replicas level.
+//! mamre calls nothing back: the caller holds the answer when it needs it,
+//! and passes it on.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+
+use mamre_egg_walker::sync::Message;
+use mamre_egg_walker::{Accountant, ContainerKind, Lv, Value};
+use mamre_rope::{Measure, Plain, Rope};
+
+use crate::piece::Piece;
+use crate::{Edit, Text, TextError, apply, isolates};
+
+/// A text of the document's own, apart from the text itself: one a map
+/// key made ([`Text::set_text`]). The same through every edit and merge.
+/// Only meaningful to the [`Text`] it came from and its replicas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TextId(pub(crate) Lv);
+
+/// A map in the document: the root map every document has
+/// ([`MapId::ROOT`]), or one a map key made ([`Text::set_map`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MapId(pub(crate) Option<Lv>);
+
+impl MapId {
+    /// The document's root map: always there, empty at first.
+    pub const ROOT: MapId = MapId(None);
+}
+
+/// What a map key holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// A plain value: never [`Value::Ref`] or [`Value::New`].
+    Value(Value),
+    /// A text of its own.
+    Text(TextId),
+    /// A map of its own.
+    Map(MapId),
+}
+
+/// What an edit, a merge or an undo changed, and for one made here, what
+/// to send (#83). Nothing changes on its own: every change comes back as
+/// one of these, from the call that made it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use = "it says what changed, to redraw, and holds the message to send to other replicas"]
+pub struct Changes {
+    /// What changed in the text, in order.
+    pub edits: Vec<Edit>,
+    /// The document's other texts that changed, each with its edits in
+    /// order, in bytes, as for the text.
+    pub texts: Vec<(TextId, Vec<Edit>)>,
+    /// The maps that had keys written, each with those keys, sorted: reread
+    /// them ([`Text::get`]). A write that lost to a later one is listed
+    /// too, since who also set a key changed.
+    pub maps: Vec<(MapId, Vec<String>)>,
+    /// For an edit made here: its new events, as a message for every other
+    /// replica (as [`Text::receive`] reads). Any replica that has
+    /// everything else this one has is level with it once it reads this.
+    /// `None` if nothing new was made, and after a merge.
+    pub send: Option<Vec<u8>>,
+}
+
+impl Changes {
+    /// Whether nothing changed and there's nothing to send.
+    pub fn is_empty(&self) -> bool {
+        self.edits.is_empty()
+            && self.texts.is_empty()
+            && self.maps.is_empty()
+            && self.send.is_none()
+    }
+}
+
+/// A text container's own replica: its text and books, kept caught up
+/// with the log as the root text is.
+pub(crate) struct Inner {
+    rope: Rope<Plain>,
+    /// Always empty: a text container holds characters only.
+    markers: isolates::Markers,
+    books: Accountant,
+}
+
+impl Inner {
+    fn new() -> Self {
+        Inner {
+            rope: Rope::new(),
+            markers: isolates::Markers::default(),
+            books: Accountant::new(),
+        }
+    }
+}
+
+fn check_at<N: Measure>(rope: &Rope<N>, at: usize) -> Result<(), TextError> {
+    if at > rope.len() {
+        return Err(TextError::OutOfBounds {
+            at,
+            len: rope.len(),
+        });
+    }
+    if !rope.is_char_boundary(at) {
+        return Err(TextError::NotCharBoundary { at });
+    }
+    Ok(())
+}
+
+fn check_range<N: Measure>(rope: &Rope<N>, range: &Range<usize>) -> Result<(), TextError> {
+    if range.start > range.end || range.end > rope.len() {
+        return Err(TextError::RangeOutOfBounds {
+            start: range.start,
+            end: range.end,
+            len: rope.len(),
+        });
+    }
+    check_at(rope, range.start)?;
+    check_at(rope, range.end)
+}
+
+impl<M: Measure> Text<M> {
+    /// What changed from event `fresh` on (all new since), with the text's
+    /// `edits`, and for a `local` edit, the message to send.
+    pub(crate) fn changes(&mut self, fresh: Lv, edits: Vec<Edit>, local: bool) -> Changes {
+        let (texts, maps) = self.elsewhere(fresh);
+        let len = self.log.len();
+        let send = (local && len > fresh).then(|| self.message(fresh..len));
+        Changes {
+            edits,
+            texts,
+            maps,
+            send,
+        }
+    }
+
+    /// Events `events` as a message.
+    pub(crate) fn message(&self, events: Range<Lv>) -> Vec<u8> {
+        let mut chunk = Vec::new();
+        self.log.encode_chunk(events, &mut chunk);
+        Message::Events(chunk).encode()
+    }
+
+    /// Brings the text containers up to the log, for events from `fresh`
+    /// on: what changed in each, and the keys written in each map.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn elsewhere(
+        &mut self,
+        fresh: Lv,
+    ) -> (Vec<(TextId, Vec<Edit>)>, Vec<(MapId, Vec<String>)>) {
+        let mut dirty: BTreeSet<Lv> = BTreeSet::new();
+        let mut maps: BTreeMap<Option<Lv>, BTreeSet<String>> = BTreeMap::new();
+        for lv in fresh..self.log.len() {
+            if let Some((map, key, value)) = self.log.write(lv) {
+                maps.entry(map).or_default().insert(key.to_string());
+                if let Some(Value::New(ContainerKind::Text)) = value {
+                    self.texts.entry(lv).or_insert_with(Inner::new);
+                }
+            } else if let Some(t) = self.log.target(lv) {
+                dirty.insert(t);
+            }
+        }
+        let mut texts = Vec::new();
+        for t in dirty {
+            let log = self.log.container_log(t);
+            let inner = self.texts.entry(t).or_insert_with(Inner::new);
+            let changes = inner.books.merge(&log, self.log.version());
+            let edits = apply(&mut inner.rope, &mut inner.markers, &inner.books, &changes);
+            if !edits.is_empty() {
+                texts.push((TextId(t), edits));
+            }
+        }
+        let maps = maps
+            .into_iter()
+            .map(|(m, keys)| (MapId(m), keys.into_iter().collect()))
+            .collect();
+        (texts, maps)
+    }
+
+    /// Runs `f`, which makes events in the log, as a step (see
+    /// [`stepped`](Self::stepped)): the root text and the containers
+    /// caught up with them, and what changed.
+    fn written<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<(R, Vec<Lv>), TextError>,
+    ) -> Result<(R, Changes), TextError> {
+        let fresh = self.log.len();
+        let (r, v) = self.stepped(f)?;
+        let edits = self.catch_up(&v);
+        Ok((r, self.changes(fresh, edits, true)))
+    }
+
+    fn check_map(&self, map: MapId) -> Result<(), TextError> {
+        match map.0 {
+            Some(m) if self.log.container_kind(m) != Some(ContainerKind::Map) => {
+                Err(TextError::NoSuchMap(map))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn inner(&self, text: TextId) -> Result<&Inner, TextError> {
+        self.texts.get(&text.0).ok_or(TextError::NoSuchText(text))
+    }
+
+    fn held(&self, value: Value, by: Lv) -> Held {
+        match value {
+            Value::New(ContainerKind::Text) => Held::Text(TextId(by)),
+            Value::New(ContainerKind::Map) => Held::Map(MapId(Some(by))),
+            Value::Ref(r) => match self.log.container_kind(r) {
+                Some(ContainerKind::Text) => Held::Text(TextId(r)),
+                Some(ContainerKind::Map) => Held::Map(MapId(Some(r))),
+                // Nothing here writes one, and a peer that does names an
+                // event: show it as the reference it is.
+                None => Held::Value(Value::Ref(r)),
+            },
+            v => Held::Value(v),
+        }
+    }
+
+    /// Sets `key` in `map` to `value`, a plain value: for a text or a map
+    /// of its own, [`set_text`](Self::set_text) or
+    /// [`set_map`](Self::set_map). Of writes to a key made at once, the
+    /// latest wins everywhere (#70). A step of its own, as any edit is.
+    pub fn set(&mut self, map: MapId, key: &str, value: Value) -> Result<Changes, TextError> {
+        if matches!(value, Value::Ref(_) | Value::New(_)) {
+            return Err(TextError::NotAPlainValue);
+        }
+        self.check_map(map)?;
+        self.written(|t| {
+            Ok((
+                (),
+                t.log.add_set(map.0, t.me, t.books.version(), key, value),
+            ))
+        })
+        .map(|(_, c)| c)
+    }
+
+    /// Sets `key` in `map` to a new, empty text of its own: its id, to edit
+    /// it with [`insert_into`](Self::insert_into). Two writers making one
+    /// key's text at once make two: the latest shows, and the other keeps
+    /// its text, under its id.
+    pub fn set_text(&mut self, map: MapId, key: &str) -> Result<(TextId, Changes), TextError> {
+        self.check_map(map)?;
+        self.written(|t| {
+            let v = t.log.add_set(
+                map.0,
+                t.me,
+                t.books.version(),
+                key,
+                Value::New(ContainerKind::Text),
+            );
+            Ok((TextId(v[0]), v))
+        })
+    }
+
+    /// Sets `key` in `map` to a new, empty map of its own: its id. As
+    /// [`set_text`](Self::set_text).
+    pub fn set_map(&mut self, map: MapId, key: &str) -> Result<(MapId, Changes), TextError> {
+        self.check_map(map)?;
+        self.written(|t| {
+            let v = t.log.add_set(
+                map.0,
+                t.me,
+                t.books.version(),
+                key,
+                Value::New(ContainerKind::Map),
+            );
+            Ok((MapId(Some(v[0])), v))
+        })
+    }
+
+    /// Removes `key` from `map`. A key that holds nothing here is left
+    /// alone: nothing changes.
+    pub fn remove(&mut self, map: MapId, key: &str) -> Result<Changes, TextError> {
+        self.check_map(map)?;
+        if self.get(map, key).is_none() {
+            return Ok(Changes::default());
+        }
+        self.written(|t| Ok(((), t.log.add_remove(map.0, t.me, t.books.version(), key))))
+            .map(|(_, c)| c)
+    }
+
+    /// What `key` in `map` holds, if anything.
+    pub fn get(&self, map: MapId, key: &str) -> Option<Held> {
+        let w = self
+            .log
+            .map_writes(map.0, self.books.version())
+            .remove(key)?;
+        Some(self.held(w.value?, w.by))
+    }
+
+    /// Every key `map` holds something under, in order, with what.
+    pub fn entries(&self, map: MapId) -> Vec<(String, Held)> {
+        self.log
+            .map_writes(map.0, self.books.version())
+            .into_iter()
+            .filter_map(|(k, w)| Some((k, self.held(w.value?, w.by))))
+            .collect()
+    }
+
+    /// Text `text`, as it is now: `None` if it isn't one of this
+    /// document's.
+    pub fn text_of(&self, text: TextId) -> Option<&Rope<Plain>> {
+        Some(&self.texts.get(&text.0)?.rope)
+    }
+
+    /// Puts `s` in at byte `at` of text `text`. A step of its own, as any
+    /// edit is, and one undo with the rest of a group it's in.
+    pub fn insert_into(&mut self, text: TextId, at: usize, s: &str) -> Result<Changes, TextError> {
+        let inner = self.inner(text)?;
+        check_at(&inner.rope, at)?;
+        let pos = inner.rope.offset_to_char(at);
+        self.written(|t| {
+            let v = t.log.add_insert_in(
+                text.0,
+                t.me,
+                t.books.version(),
+                pos,
+                s.chars().map(Piece::Char),
+            );
+            Ok(((), v))
+        })
+        .map(|(_, c)| c)
+    }
+
+    /// Takes the bytes in `range` out of text `text`.
+    pub fn delete_from(&mut self, text: TextId, range: Range<usize>) -> Result<Changes, TextError> {
+        let inner = self.inner(text)?;
+        check_range(&inner.rope, &range)?;
+        if range.is_empty() {
+            return Ok(Changes::default());
+        }
+        let chars = inner.rope.offset_to_char(range.start)..inner.rope.offset_to_char(range.end);
+        self.written(|t| {
+            Ok((
+                (),
+                t.log.add_delete_in(text.0, t.me, t.books.version(), chars),
+            ))
+        })
+        .map(|(_, c)| c)
+    }
+}

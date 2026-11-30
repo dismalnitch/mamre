@@ -40,7 +40,7 @@ use std::ops::Range;
 use mamre_rope::Measure;
 
 use crate::piece::Piece;
-use crate::{Edit, Text, TextError};
+use crate::{Changes, Edit, Text, TextError};
 
 /// Which way text runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -406,8 +406,8 @@ impl<M: Measure> Text<M> {
         &mut self,
         range: Range<usize>,
         direction: Direction,
-    ) -> Result<(IsolateId, Vec<Edit>), TextError> {
-        self.stepped(|t| t.mark_isolate_step(range, direction))
+    ) -> Result<(IsolateId, Changes), TextError> {
+        self.local(|t| t.mark_isolate_step(range, direction))
     }
 
     fn mark_isolate_step(
@@ -455,8 +455,8 @@ impl<M: Measure> Text<M> {
     /// Makes isolate `id` no isolate: its text stays, in whatever it was
     /// nested in. A lost one ([`lost_isolates`](Self::lost_isolates)) can
     /// be removed too.
-    pub fn remove_isolate(&mut self, id: IsolateId) -> Result<Vec<Edit>, TextError> {
-        self.stepped(|t| t.remove_isolate_step(id))
+    pub fn remove_isolate(&mut self, id: IsolateId) -> Result<Changes, TextError> {
+        self.local_edits(|t| t.remove_isolate_step(id))
     }
 
     fn remove_isolate_step(&mut self, id: IsolateId) -> Result<Vec<Edit>, TextError> {
@@ -480,8 +480,8 @@ impl<M: Measure> Text<M> {
         at: usize,
         text: &str,
         isolate: IsolateId,
-    ) -> Result<Vec<Edit>, TextError> {
-        self.stepped(|t| t.insert_in_step(at, text, isolate))
+    ) -> Result<Changes, TextError> {
+        self.local_edits(|t| t.insert_in_step(at, text, isolate))
     }
 
     fn insert_in_step(
