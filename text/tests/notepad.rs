@@ -12,7 +12,7 @@
 //! nodes in its `columns` list. Two people adding columns and ink at once
 //! both keep theirs, and their edits to one column's text merge.
 
-use mamre_text::{Held, ListId, MapId, Text, TextId, Value};
+use mamre_text::{Action, Held, ListId, MapId, Text, TextId, Value};
 
 /// Postillae's `Workspace`, as far as notepads go, over a `Text`.
 struct Workspace {
@@ -22,9 +22,10 @@ struct Workspace {
 }
 
 impl Workspace {
-    /// A new workspace: its notepads' root list, made once, here.
-    fn create(me: &str) -> Self {
-        let mut t = Text::new(me);
+    /// A new workspace: its notepads' root list, made once, here. `me` is
+    /// this device's writer, for user `user` (#84).
+    fn create(me: &str, user: &str) -> Self {
+        let mut t = Text::new_for(me, user);
         let _ = t.set_list(MapId::ROOT, "notepads").unwrap();
         Workspace {
             t,
@@ -34,9 +35,9 @@ impl Workspace {
     }
 
     /// Another device's copy of a workspace, from its file.
-    fn open(me: &str, file: &[u8]) -> Self {
+    fn open(me: &str, user: &str, file: &[u8]) -> Self {
         Workspace {
-            t: Text::open(me, file).unwrap(),
+            t: Text::open_for(me, user, file).unwrap(),
             me: me.into(),
             clock: 0,
         }
@@ -87,7 +88,7 @@ impl Workspace {
         let tree = self.notepads_tree();
         let at = self.t.list(tree).unwrap().len();
         let now = self.now();
-        self.t.begin_group_named("new notepad");
+        self.t.begin_group_named(Action::new("notepad.add"));
         let (node, _) = self.t.add_node(tree, at).unwrap();
         let _ = self
             .t
@@ -129,7 +130,7 @@ impl Workspace {
 
     /// Another column, after the last: one step.
     fn add_column(&mut self, notepad: MapId) -> MapId {
-        self.t.begin_group_named("new column");
+        self.t.begin_group_named(Action::new("column.add"));
         let c = self.new_column(notepad);
         let _ = self.t.end_group();
         c
@@ -185,7 +186,7 @@ impl Workspace {
             .zip(text[head..].bytes().rev())
             .take_while(|(a, b)| a == b)
             .count();
-        self.t.begin_group_named("edit column");
+        self.t.begin_group_named(Action::new("column.edit"));
         let _ = self.t.delete_from(body, head..old.len() - tail).unwrap();
         let _ = self
             .t
@@ -258,9 +259,9 @@ fn sync(a: &mut Workspace, b: &mut Workspace) {
 #[test]
 fn two_people_on_one_notepad_keep_everything() {
     // Zach makes a workspace with a notepad; Kat's device opens a copy.
-    let mut zach = Workspace::create("zach");
+    let mut zach = Workspace::create("zach@laptop", "zach");
     let plans = zach.add_notepad("Plans");
-    let mut kat = Workspace::open("kat", &zach.save());
+    let mut kat = Workspace::open("kat@ipad", "kat", &zach.save());
     let (kplans, title) = kat.notepads()[0].clone();
     assert_eq!(title, "Plans");
     assert_eq!(kat.view(), zach.view());
@@ -347,8 +348,27 @@ fn two_people_on_one_notepad_keep_everything() {
     assert_eq!(kat.notepads().len(), 1);
     assert!(kat.flag(ideas, "trashed"));
 
+    // Each device's history says who did what, by code (#84).
+    let made: Vec<(Option<String>, String)> = kat
+        .t
+        .history()
+        .into_iter()
+        .filter_map(|s| Some((s.user, s.action?.code)))
+        .collect();
+    for want in [
+        ("zach", "notepad.add"),
+        ("kat", "notepad.add"),
+        ("kat", "column.add"),
+        ("zach", "column.edit"),
+    ] {
+        assert!(
+            made.contains(&(Some(want.0.into()), want.1.into())),
+            "{want:?} in {made:?}"
+        );
+    }
+
     // And a file of it reads back the same, on either device.
-    let mut again = Workspace::open("zach-phone", &kat.save());
+    let mut again = Workspace::open("zach@phone", "zach", &kat.save());
     assert_eq!(again.view(), zach.view());
     // Edits go on after opening, and reach the others.
     let col = again.add_column(plans_in(&again));
