@@ -82,7 +82,12 @@ impl Accountant {
         let (made, version) = self.reverse(log, agent, step.clone());
         let h = self.history.entry(agent).or_default();
         h.undone.insert(step.start, made.clone());
-        h.undos.insert(made.start);
+        // An undo that made nothing (everything it would put back was
+        // written over since) is no step: its start is where this agent's
+        // next step starts, which mustn't be taken for an undo.
+        if !made.is_empty() {
+            h.undos.insert(made.start);
+        }
         h.redo.push(step.start);
         h.seen = made.end;
         Some(version)
@@ -472,16 +477,30 @@ fn reverse_writes<T: Clone>(
     writes: &[Lv],
     in_step: &HashSet<Lv>,
 ) -> Vec<Lv> {
-    let mut keys: BTreeMap<Option<Lv>, BTreeSet<String>> = BTreeMap::new();
+    // The step's last write to each key.
+    let mut keys: BTreeMap<Option<Lv>, BTreeMap<String, Lv>> = BTreeMap::new();
     for &w in writes {
         let (map, key, _) = log.write(w).expect("a map's write");
-        keys.entry(map).or_default().insert(key.to_string());
+        let last = keys.entry(map).or_default().entry(key.to_string()).or_insert(w);
+        *last = (*last).max(w);
     }
+    // What a write set, a new container named by its write.
+    let set = |log: &OpLog<T>, w: Lv| match log.write(w).expect("a map's write").2 {
+        Some(Value::New(_)) => Some(Value::Ref(w)),
+        other => other.cloned(),
+    };
     for (map, keys) in keys {
         let then = log.map_writes(map, now);
         let was = log.map_writes(map, before);
-        for key in keys {
-            if !then.get(&key).is_some_and(|w| in_step.contains(&w.by)) {
+        for (key, mine) in keys {
+            // Put back only what's still the step's: its write wins, or this
+            // agent's own undo or redo since put the step's value back (an
+            // undo of the step after it). Anyone else's write since stays.
+            let still = then.get(&key).is_some_and(|w| {
+                in_step.contains(&w.by)
+                    || (log.event(w.by).agent == agent && set(log, w.by) == set(log, mine))
+            });
+            if !still {
                 continue;
             }
             v = match was.get(&key) {

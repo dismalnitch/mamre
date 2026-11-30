@@ -53,7 +53,7 @@ mod units;
 
 mod reconcile;
 
-pub use containers::{Changes, Held, MapId, TextId};
+pub use containers::{Also, Changes, Held, MapId, TextId, Written};
 pub use isolates::{Direction, Isolate, IsolateId};
 pub use mamre_egg_walker::{ContainerKind, Value};
 pub use paragraphs::{Kind, Paragraph};
