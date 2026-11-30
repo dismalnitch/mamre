@@ -41,16 +41,16 @@ impl Replica {
 
     fn type_(&mut self, at: usize, text: &str) {
         let e = self.text.insert(at, text).unwrap();
-        self.apply(e);
+        self.apply(e.edits);
     }
 
     /// Undoes, keeping the editor up to date; whether there was a step.
     fn undo(&mut self) -> bool {
-        self.text.undo().map(|e| self.apply(e)).is_some()
+        self.text.undo().map(|e| self.apply(e.edits)).is_some()
     }
 
     fn redo(&mut self) -> bool {
-        self.text.redo().map(|e| self.apply(e)).is_some()
+        self.text.redo().map(|e| self.apply(e.edits)).is_some()
     }
 }
 
@@ -65,12 +65,12 @@ fn sync(a: &mut Replica, b: &mut Replica) {
         for m in std::mem::take(&mut to_b) {
             let got = b.text.receive(&m).unwrap();
             to_a.extend(got.reply);
-            b.apply(got.edits);
+            b.apply(got.changes.edits);
         }
         for m in std::mem::take(&mut to_a) {
             let got = a.text.receive(&m).unwrap();
             to_b.extend(got.reply);
-            a.apply(got.edits);
+            a.apply(got.changes.edits);
         }
     }
     panic!("they kept talking");
@@ -104,8 +104,8 @@ fn a_group_is_one_step() {
         a.type_(4 + i, &c.to_string());
     }
     let e = a.text.delete(0..4).unwrap();
-    a.apply(e);
-    a.text.end_group();
+    a.apply(e.edits);
+    let _ = a.text.end_group();
     assert!(!a.text.in_group());
     assert_eq!(a.editor, "two");
     assert!(a.undo());
@@ -119,9 +119,9 @@ fn groups_nest() {
     a.type_(0, "a");
     a.text.begin_group();
     a.type_(1, "b");
-    a.text.end_group();
+    let _ = a.text.end_group();
     a.type_(2, "c");
-    a.text.end_group();
+    let _ = a.text.end_group();
     assert!(a.undo());
     assert_eq!(a.editor, "", "only the outermost group counts");
 }
@@ -131,7 +131,7 @@ fn a_replace_is_one_step() {
     let mut a = Replica::new("a");
     a.type_(0, "hello world");
     let e = a.text.replace(0..5, "goodbye").unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     assert!(a.undo());
     assert_eq!(a.editor, "hello world");
     assert!(a.redo());
@@ -143,11 +143,11 @@ fn a_section_move_is_one_step() {
     let mut a = Replica::new("a");
     a.type_(0, "Intro\nbody\nLater\nmore\n");
     let (_, e) = a.text.mark_section(0, 1).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     let (later, e) = a.text.mark_section(11, 1).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     let e = a.text.move_section(later, 0).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     assert_eq!(a.editor, "Later\nmore\nIntro\nbody\n");
     assert!(a.undo());
     assert_eq!(a.editor, "Intro\nbody\nLater\nmore\n");
@@ -163,7 +163,7 @@ fn a_section_mark_is_undone() {
     let mut a = Replica::new("a");
     a.type_(0, "Title\ntext");
     let (title, e) = a.text.mark_section(0, 1).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     assert_eq!(a.text.sections().len(), 1);
     assert!(a.undo());
     assert!(a.text.sections().is_empty());
@@ -178,7 +178,7 @@ fn an_isolate_is_undone() {
     let start = "say ".len();
     let end = start + "שלום".len();
     let (_, e) = a.text.mark_isolate(start..end, Direction::RightToLeft).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     assert_eq!(a.text.isolates().len(), 1);
     assert!(a.undo());
     assert!(a.text.isolates().is_empty());
@@ -206,7 +206,7 @@ fn others_edits_stay() {
     sync(&mut a, &mut b);
     // a deletes "world" while b adds to the end.
     let e = a.text.delete(5..11).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     b.type_(11, "!");
     sync(&mut a, &mut b);
     assert_eq!(a.editor, "hello!");
@@ -248,7 +248,7 @@ fn a_moved_text_goes_back_while_another_types_in_it() {
     // a moves "two " to the end; b types inside it, where it was. A move
     // is a delete and an insert (#68): b's typing stays at the old spot.
     let e = a.text.move_text(4..8, 13).unwrap();
-    a.apply(e);
+    a.apply(e.edits);
     b.type_(6, "o");
     sync(&mut a, &mut b);
     assert_eq!(a.editor, "one othreetwo ");
@@ -394,14 +394,14 @@ proptest! {
                     let bs = boundaries(&rs[r].editor);
                     let (a, b) = (*a.get(&bs), *b.get(&bs));
                     let e = rs[r].text.delete(a.min(b)..a.max(b)).unwrap();
-                    rs[r].apply(e);
+                    rs[r].apply(e.edits);
                     Some(r)
                 }
                 Act::Move(r, a, b, t) => {
                     let bs = boundaries(&rs[r].editor);
                     let (a, b, t) = (*a.get(&bs), *b.get(&bs), *t.get(&bs));
                     let e = rs[r].text.move_text(a.min(b)..a.max(b), t).unwrap();
-                    rs[r].apply(e);
+                    rs[r].apply(e.edits);
                     Some(r)
                 }
                 Act::Mark(r, p, level) => {
@@ -409,7 +409,7 @@ proptest! {
                     if bs.len() > 1 {
                         let at = *p.get(&bs[..bs.len() - 1]);
                         let (_, e) = rs[r].text.mark_section(at, level).unwrap();
-                        rs[r].apply(e);
+                        rs[r].apply(e.edits);
                     }
                     Some(r)
                 }
@@ -440,7 +440,7 @@ proptest! {
                     let k = i.index(wire.len());
                     let (to, m) = if keep { wire[k].clone() } else { wire.remove(k) };
                     let got = rs[to].text.receive(&m).unwrap();
-                    rs[to].apply(got.edits);
+                    rs[to].apply(got.changes.edits);
                     for reply in got.reply {
                         for other in (0..3).filter(|&o| o != to) {
                             wire.push((other, reply.clone()));
@@ -459,13 +459,13 @@ proptest! {
             {
                 grouped[r] -= 1;
                 if grouped[r] == 0 {
-                    rs[r].text.end_group();
+                    let _ = rs[r].text.end_group();
                 }
             }
         }
         for (r, g) in rs.iter_mut().zip(grouped) {
             if g > 0 {
-                r.text.end_group();
+                let _ = r.text.end_group();
             }
         }
         for a in 0..3 {

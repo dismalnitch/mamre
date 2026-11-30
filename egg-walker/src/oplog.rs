@@ -470,8 +470,12 @@ impl<T: Clone> OpLog<T> {
     }
 
     /// The kind of container event `lv` made (#69), if it made one: a map
-    /// write of a new container.
+    /// write of a new container. `None` for an event this log doesn't
+    /// have.
     pub fn container_kind(&self, lv: Lv) -> Option<ContainerKind> {
+        if lv >= self.len() {
+            return None;
+        }
         match &self.run_of(lv).op {
             RunOp::Set { value: Value::New(kind), .. } => Some(*kind),
             _ => None,

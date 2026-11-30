@@ -18,7 +18,7 @@ use std::ops::Range;
 
 use mamre_rope::Measure;
 
-use crate::{Edit, SectionId, Text, TextError};
+use crate::{Changes, SectionId, Text, TextError};
 
 /// Levels from here up are kinds that aren't headings. They nest inside
 /// every heading's section, since a section ends only at a mark at its
@@ -107,7 +107,7 @@ impl<M: Measure> Text<M> {
     ///
     /// Text before the first break can't be given a kind:
     /// [`TextError::NoBreak`].
-    pub fn set_kind(&mut self, at: usize, kind: Kind) -> Result<(SectionId, Vec<Edit>), TextError> {
+    pub fn set_kind(&mut self, at: usize, kind: Kind) -> Result<(SectionId, Changes), TextError> {
         self.check_at(at)?;
         let starts = self.break_before(at).ok_or(TextError::NoBreak { at })?;
         self.mark_section(starts, kind.level())

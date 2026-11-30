@@ -4,7 +4,7 @@ use mamre_text::{Kind, Text, TextError};
 
 fn text(s: &str) -> Text {
     let mut t = Text::new("a");
-    t.insert(0, s).unwrap();
+    let _ = t.insert(0, s).unwrap();
     t
 }
 
@@ -41,7 +41,7 @@ use Kind::{Code, Equation, Heading, Quote, Text as Plain};
 #[test]
 fn a_kind_is_not_text_and_stays_with_its_paragraph() {
     let mut t = text("\nTitle\nbody");
-    t.set_kind(3, Heading(1)).unwrap();
+    let _ = t.set_kind(3, Heading(1)).unwrap();
     assert_eq!(t.to_string(), "\nTitle\nbody");
     assert_eq!(
         shape(&t),
@@ -57,8 +57,8 @@ fn a_kind_is_not_text_and_stays_with_its_paragraph() {
     );
 
     // Typed into, at its start and before it: still the heading.
-    t.insert(1, "The ").unwrap();
-    t.insert(0, "x").unwrap();
+    let _ = t.insert(1, "The ").unwrap();
+    let _ = t.insert(0, "x").unwrap();
     assert_eq!(
         shape(&t),
         [
@@ -69,9 +69,9 @@ fn a_kind_is_not_text_and_stays_with_its_paragraph() {
     );
 
     // Set again: the last one stands. Text takes the mark away.
-    t.set_kind(5, Quote).unwrap();
+    let _ = t.set_kind(5, Quote).unwrap();
     assert_eq!(t.kind_at(5), Quote);
-    t.set_kind(5, Plain).unwrap();
+    let _ = t.set_kind(5, Plain).unwrap();
     assert_eq!(t.kind_at(5), Plain);
     assert!(t.paragraphs().iter().all(|p| p.id.is_none()));
 }
@@ -79,12 +79,12 @@ fn a_kind_is_not_text_and_stays_with_its_paragraph() {
 #[test]
 fn an_empty_paragraph_has_a_kind_before_anything_is_typed() {
     let mut t = text("\none\n");
-    t.set_kind(5, Code).unwrap();
+    let _ = t.set_kind(5, Code).unwrap();
     assert_eq!(
         shape(&t),
         [para(Plain, ""), para(Plain, "one"), para(Code, "")]
     );
-    t.insert(5, "let x;").unwrap();
+    let _ = t.insert(5, "let x;").unwrap();
     assert_eq!(shape(&t)[2], para(Code, "let x;"));
 }
 
@@ -101,17 +101,17 @@ fn text_before_the_first_break_takes_no_kind() {
         t.set_kind(7, Quote).unwrap_err(),
         TextError::NoBreak { at: 7 }
     );
-    t.set_kind(8, Quote).unwrap();
+    let _ = t.set_kind(8, Quote).unwrap();
     assert_eq!(shape(&t), [para(Plain, "opening"), para(Quote, "next")]);
 }
 
 #[test]
 fn return_and_backspace_do_what_a_writer_expects() {
     let mut t = text("\nHeading\nbody");
-    t.set_kind(1, Heading(2)).unwrap();
+    let _ = t.set_kind(1, Heading(2)).unwrap();
 
     // Return at the heading's end: a plain paragraph under it.
-    t.insert(8, "\n").unwrap();
+    let _ = t.insert(8, "\n").unwrap();
     assert_eq!(
         shape(&t),
         [
@@ -123,20 +123,20 @@ fn return_and_backspace_do_what_a_writer_expects() {
     );
 
     // Return in its middle: the first half is still the heading.
-    t.insert(5, "\n").unwrap();
+    let _ = t.insert(5, "\n").unwrap();
     assert_eq!(
         shape(&t)[1..3],
         [para(Heading(2), "Head"), para(Plain, "ing")]
     );
 
     // Backspace at the start of the second half: joined, a heading again.
-    t.delete(5..6).unwrap();
+    let _ = t.delete(5..6).unwrap();
     assert_eq!(shape(&t)[1], para(Heading(2), "Heading"));
 
     // Backspace at the start of the heading: it joins what's above, and
     // its kind goes with its break.
-    t.insert(0, "above").unwrap();
-    t.delete(5..6).unwrap();
+    let _ = t.insert(0, "above").unwrap();
+    let _ = t.delete(5..6).unwrap();
     assert_eq!(shape(&t)[0], para(Plain, "aboveHeading"));
 }
 
@@ -146,15 +146,15 @@ fn a_section_moves_whole_with_the_kinds_in_it() {
     let s = t.to_string();
     let at = |w: &str| s.find(w).unwrap();
     let (one, _) = t.set_kind(at("One"), Heading(1)).unwrap();
-    t.set_kind(at("quoted"), Quote).unwrap();
+    let _ = t.set_kind(at("quoted"), Quote).unwrap();
     let (two, _) = t.set_kind(at("Two"), Heading(1)).unwrap();
-    t.set_kind(at("2+2"), Equation).unwrap();
+    let _ = t.set_kind(at("2+2"), Equation).unwrap();
 
     // A section starts at its break and a quote in it doesn't end it.
     assert_eq!(t.section_range(one), Some(at("One") - 1..at("Two") - 1));
     assert_eq!(t.section_range(two), Some(at("Two") - 1..s.len()));
 
-    t.move_section(two, 0).unwrap();
+    let _ = t.move_section(two, 0).unwrap();
     assert_eq!(t.to_string(), "\nTwo\n2+2\nOne\nplain\nquoted");
     assert_eq!(
         shape(&t),
@@ -176,10 +176,10 @@ fn two_writers_agree_and_a_file_keeps_kinds() {
     sync(&mut a, &mut b);
 
     // Both set the same paragraph at once; one types in the other.
-    a.set_kind(1, Heading(1)).unwrap();
-    b.set_kind(1, Quote).unwrap();
-    b.insert(13, "!").unwrap();
-    a.set_kind(8, Code).unwrap();
+    let _ = a.set_kind(1, Heading(1)).unwrap();
+    let _ = b.set_kind(1, Quote).unwrap();
+    let _ = b.insert(13, "!").unwrap();
+    let _ = a.set_kind(8, Code).unwrap();
     sync(&mut a, &mut b);
     assert_eq!(shape(&a), shape(&b));
     assert!(matches!(a.kind_at(1), Heading(1) | Quote));

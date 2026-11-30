@@ -37,7 +37,7 @@ fn main() {
     let text = book();
     let start = Instant::now();
     let mut t: Text<Units> = Text::with_measure("bench");
-    t.insert(0, &text).unwrap();
+    let _ = t.insert(0, &text).unwrap();
     // Every heading, marked at its level.
     let mut chapters = Vec::new();
     let mut at = 0;

@@ -45,6 +45,7 @@ use mamre_egg_walker::{Accountant, AgentId, Change, Copied, Follow, Lv, OpLog, S
 use mamre_rope::Measure;
 pub use mamre_rope::{Plain, Rope, Unit, Units};
 
+mod containers;
 mod isolates;
 mod paragraphs;
 mod piece;
@@ -52,7 +53,9 @@ mod units;
 
 mod reconcile;
 
+pub use containers::{Changes, Held, MapId, TextId};
 pub use isolates::{Direction, Isolate, IsolateId};
+pub use mamre_egg_walker::{ContainerKind, Value};
 pub use paragraphs::{Kind, Paragraph};
 use piece::Piece;
 
@@ -76,6 +79,11 @@ pub struct Text<M: Measure = Plain> {
     /// The sequence's markers, which the rope leaves out: where the
     /// isolates open and close.
     markers: isolates::Markers,
+    /// The document's other texts, by id (#69): each caught up with the
+    /// log, as the text is.
+    texts: HashMap<Lv, containers::Inner>,
+    /// Where the history was when the editor's outermost group began.
+    group_from: Lv,
 }
 
 /// What an edit did to the text, in byte offsets, in order: each as the
@@ -146,11 +154,13 @@ pub struct Section {
 
 /// What came of a message.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use = "it says what changed, to redraw, and holds the reply to send back"]
 pub struct Received {
     /// What to send back to the replica it came from, in order.
     pub reply: Vec<Vec<u8>>,
-    /// What changed in the text, in order.
-    pub edits: Vec<Edit>,
+    /// What changed: in the text, and anywhere else in the document. Its
+    /// `send` is `None`: nothing was made here.
+    pub changes: Changes,
 }
 
 /// Why an edit couldn't be made. Nothing changes.
@@ -175,6 +185,13 @@ pub enum TextError {
     /// The paragraph at `at` has no line break before it to carry a kind:
     /// it's the text before the first one.
     NoBreak { at: usize },
+    /// There's no map with that id in this document.
+    NoSuchMap(MapId),
+    /// There's no text with that id in this document.
+    NoSuchText(TextId),
+    /// A map is set to a reference or a new container: a new text or map
+    /// is [`Text::set_text`] or [`Text::set_map`].
+    NotAPlainValue,
 }
 
 /// Why a message couldn't be read: damaged, or not one of ours. Nothing
@@ -206,6 +223,11 @@ impl fmt::Display for TextError {
             TextError::CrossesIsolate => write!(f, "the range takes part of an isolate"),
             TextError::NoBreak { at } => {
                 write!(f, "the paragraph at byte {at} has no line break before it")
+            }
+            TextError::NoSuchMap(_) => write!(f, "no such map in this document"),
+            TextError::NoSuchText(_) => write!(f, "no such text in this document"),
+            TextError::NotAPlainValue => {
+                write!(f, "a reference or a new container, not a plain value")
             }
         }
     }
@@ -487,6 +509,8 @@ impl<M: Measure> Text<M> {
             saved: 0,
             watchers: HashMap::new(),
             markers: isolates::Markers::default(),
+            texts: HashMap::new(),
+            group_from: 0,
         }
     }
 
@@ -657,22 +681,57 @@ impl<M: Measure> Text<M> {
         r
     }
 
+    /// Runs `f` as a step, as [`stepped`](Self::stepped) does: what it
+    /// did, with what changed elsewhere and the message to send (#83).
+    fn local<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<(R, Vec<Edit>), TextError>,
+    ) -> Result<(R, Changes), TextError> {
+        let fresh = self.log.len();
+        let (r, edits) = self.stepped(f)?;
+        Ok((r, self.changes(fresh, edits, true)))
+    }
+
+    /// [`local`](Self::local), for an edit that's only its edits.
+    fn local_edits(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<Vec<Edit>, TextError>,
+    ) -> Result<Changes, TextError> {
+        self.local(|t| Ok(((), f(t)?))).map(|(_, c)| c)
+    }
+
     /// Starts a group: every edit from here to the matching
     /// [`end_group`](Self::end_group) is one step, undone as one (a typed
     /// word, say, or whatever the editor calls a step). Groups nest, and
     /// only the outermost counts. Outside a group, each call that edits
     /// is a step of its own.
     pub fn begin_group(&mut self) {
+        if !self.log.in_group(self.me) {
+            self.group_from = self.log.len();
+        }
         self.log.begin_group(self.me);
     }
 
-    /// Ends the group [`begin_group`](Self::begin_group) started.
+    /// Ends the group [`begin_group`](Self::begin_group) started. Each
+    /// edit in it sent its own events; ending the outermost group says to
+    /// other replicas that the step is whole, in `send` (it carries the
+    /// step's last event again, with its end). Nothing else changes.
     ///
     /// # Panics
     ///
     /// Without a `begin_group` to end.
-    pub fn end_group(&mut self) {
+    pub fn end_group(&mut self) -> Changes {
         self.log.end_group(self.me);
+        if self.log.in_group(self.me) {
+            return Changes::default();
+        }
+        let last = (self.group_from..self.log.len())
+            .rev()
+            .find(|&lv| self.log.event(lv).agent == self.me);
+        Changes {
+            send: last.map(|lv| self.message(lv..lv + 1)),
+            ..Changes::default()
+        }
     }
 
     /// Whether a group is open.
@@ -693,10 +752,11 @@ impl<M: Measure> Text<M> {
     /// # Panics
     ///
     /// Inside a group.
-    pub fn undo(&mut self) -> Option<Vec<Edit>> {
+    pub fn undo(&mut self) -> Option<Changes> {
         let fresh = self.log.len();
         let v = self.books.make_undo(&mut self.log, self.me)?;
-        Some(self.catch_up_hinting(fresh, &v))
+        let edits = self.catch_up_hinting(fresh, &v);
+        Some(self.changes(fresh, edits, true))
     }
 
     /// Redoes the step [`undo`](Self::undo) last undid, if this writer has
@@ -705,17 +765,18 @@ impl<M: Measure> Text<M> {
     /// # Panics
     ///
     /// Inside a group.
-    pub fn redo(&mut self) -> Option<Vec<Edit>> {
+    pub fn redo(&mut self) -> Option<Changes> {
         let fresh = self.log.len();
         let v = self.books.make_redo(&mut self.log, self.me)?;
-        Some(self.catch_up_hinting(fresh, &v))
+        let edits = self.catch_up_hinting(fresh, &v);
+        Some(self.changes(fresh, edits, true))
     }
 
     /// Puts `text` in at byte `at`. Where an isolate starts or ends
     /// there, the text goes outside it: [`insert_in`](Self::insert_in)
     /// puts it inside.
-    pub fn insert(&mut self, at: usize, text: &str) -> Result<Vec<Edit>, TextError> {
-        self.stepped(|t| t.insert_step(at, text))
+    pub fn insert(&mut self, at: usize, text: &str) -> Result<Changes, TextError> {
+        self.local_edits(|t| t.insert_step(at, text))
     }
 
     fn insert_step(&mut self, at: usize, text: &str) -> Result<Vec<Edit>, TextError> {
@@ -751,8 +812,8 @@ impl<M: Measure> Text<M> {
     /// Takes out the text in `range`. An isolate goes with it if all of
     /// the isolate does; one that only starts or ends in the range keeps
     /// what's left of it.
-    pub fn delete(&mut self, range: Range<usize>) -> Result<Vec<Edit>, TextError> {
-        self.stepped(|t| t.delete_step(range))
+    pub fn delete(&mut self, range: Range<usize>) -> Result<Changes, TextError> {
+        self.local_edits(|t| t.delete_step(range))
     }
 
     fn delete_step(&mut self, range: Range<usize>) -> Result<Vec<Edit>, TextError> {
@@ -808,14 +869,14 @@ impl<M: Measure> Text<M> {
     }
 
     /// Replaces the text in `range` with `text`.
-    pub fn replace(&mut self, range: Range<usize>, text: &str) -> Result<Vec<Edit>, TextError> {
-        self.stepped(|t| t.replace_step(range, text))
+    pub fn replace(&mut self, range: Range<usize>, text: &str) -> Result<Changes, TextError> {
+        self.local_edits(|t| t.replace_step(range, text))
     }
 
     fn replace_step(&mut self, range: Range<usize>, text: &str) -> Result<Vec<Edit>, TextError> {
         self.check_range(&range)?;
-        let mut edits = self.delete(range.clone())?;
-        edits.extend(self.insert(range.start, text)?);
+        let mut edits = self.delete_step(range.clone())?;
+        edits.extend(self.insert_step(range.start, text)?);
         Ok(edits)
     }
 
@@ -835,8 +896,8 @@ impl<M: Measure> Text<M> {
     /// An isolate goes along if all of it moves. Text that leaves its
     /// isolate behind keeps the direction it was set in: it's made an
     /// isolate of that direction where it lands, unless it lands in one.
-    pub fn move_text(&mut self, range: Range<usize>, to: usize) -> Result<Vec<Edit>, TextError> {
-        self.stepped(|t| t.move_text_step(range, to))
+    pub fn move_text(&mut self, range: Range<usize>, to: usize) -> Result<Changes, TextError> {
+        self.local_edits(|t| t.move_text_step(range, to))
     }
 
     fn move_text_step(&mut self, range: Range<usize>, to: usize) -> Result<Vec<Edit>, TextError> {
@@ -966,8 +1027,9 @@ impl<M: Measure> Text<M> {
     /// elsewhere is moved (a delete and an insert, with what's on it going
     /// along: see [`move_text`](Self::move_text)), not retyped. The edits say what it
     /// did.
-    pub fn reconcile(&mut self, incoming: &str) -> Vec<Edit> {
-        self.stepped(|t| t.reconcile_step(incoming))
+    pub fn reconcile(&mut self, incoming: &str) -> Changes {
+        self.local_edits(|t| Ok(t.reconcile_step(incoming)))
+            .expect("reconciling always works")
     }
 
     fn reconcile_step(&mut self, incoming: &str) -> Vec<Edit> {
@@ -996,7 +1058,7 @@ impl<M: Measure> Text<M> {
             gone.push(at..old.len());
         }
         for r in gone.iter().rev() {
-            edits.extend(self.delete(r.clone()).expect("in the text"));
+            edits.extend(self.delete_step(r.clone()).expect("in the text"));
         }
         // The kept pieces as they are now, in the text's order, and as
         // they should be. Those in the longest run in both orders stay;
@@ -1041,7 +1103,7 @@ impl<M: Measure> Text<M> {
                 None => 0,
             };
             if to != range.start && to != range.end {
-                edits.extend(self.move_text(range.clone(), to).expect("in the text"));
+                edits.extend(self.move_text_step(range.clone(), to).expect("in the text"));
             }
             seq.remove(from);
             let at = match t.checked_sub(1).map(|p| want[p]) {
@@ -1056,7 +1118,7 @@ impl<M: Measure> Text<M> {
             match p {
                 Piece::Old(r) => at += r.len(),
                 Piece::New(r) => {
-                    edits.extend(self.insert(at, &incoming[r.clone()]).expect("in the text"));
+                    edits.extend(self.insert_step(at, &incoming[r.clone()]).expect("in the text"));
                     at += r.len();
                 }
             }
@@ -1071,8 +1133,8 @@ impl<M: Measure> Text<M> {
         &mut self,
         at: usize,
         level: u8,
-    ) -> Result<(SectionId, Vec<Edit>), TextError> {
-        self.stepped(|t| t.mark_section_step(at, level))
+    ) -> Result<(SectionId, Changes), TextError> {
+        self.local(|t| t.mark_section_step(at, level))
     }
 
     fn mark_section_step(
@@ -1140,7 +1202,7 @@ impl<M: Measure> Text<M> {
     }
 
     /// Moves section `id`, subsections and all, to byte `to`.
-    pub fn move_section(&mut self, id: SectionId, to: usize) -> Result<Vec<Edit>, TextError> {
+    pub fn move_section(&mut self, id: SectionId, to: usize) -> Result<Changes, TextError> {
         let range = self.section_range(id).ok_or(TextError::NoSuchSection(id))?;
         self.move_text(range, to)
     }
@@ -1242,7 +1304,8 @@ impl<M: Measure> Text<M> {
                     return Ok(out);
                 }
                 let to = self.log.version().to_vec();
-                out.edits = self.catch_up_hinting(fresh, &to);
+                let edits = self.catch_up_hinting(fresh, &to);
+                out.changes = self.changes(fresh, edits, false);
             }
         }
         Ok(out)
@@ -1277,6 +1340,8 @@ impl<M: Measure> Text<M> {
             saved: 0,
             watchers: HashMap::new(),
             markers: isolates::Markers::default(),
+            texts: HashMap::new(),
+            group_from: 0,
         };
         if let Some(snapshot) = loaded.snapshot {
             let mut doc = String::new();
@@ -1291,6 +1356,7 @@ impl<M: Measure> Text<M> {
         }
         let to = text.log.version().to_vec();
         text.catch_up(&to);
+        let _ = text.elsewhere(0);
         text.saved = text.log.len();
         text.books.start_undo(&text.log, me);
         Ok(text)

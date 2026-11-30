@@ -10,7 +10,7 @@ use Direction::{LeftToRight as Ltr, RightToLeft as Rtl};
 
 fn text(s: &str) -> Text {
     let mut t = Text::new("me");
-    t.insert(0, s).unwrap();
+    let _ = t.insert(0, s).unwrap();
     t
 }
 
@@ -58,7 +58,7 @@ fn sync(a: &mut Text, b: &mut Text) {
 fn an_isolate_is_not_text() {
     let mut t = text("abc אבג def");
     let (id, edits) = t.mark_isolate(4..10, Rtl).unwrap();
-    assert_eq!(edits, [Edit::Isolates]);
+    assert_eq!(edits.edits, [Edit::Isolates]);
     // The text is what it was, to the byte.
     assert_eq!((t.to_string().as_str(), t.len()), ("abc אבג def", 14));
     assert_eq!(
@@ -71,7 +71,7 @@ fn an_isolate_is_not_text() {
         }]
     );
     // Removing it leaves the text too.
-    assert_eq!(t.remove_isolate(id), Ok(vec![Edit::Isolates]));
+    assert_eq!(t.remove_isolate(id).map(|c| c.edits), Ok(vec![Edit::Isolates]));
     assert_eq!(
         (t.to_string().as_str(), t.isolates()),
         ("abc אבג def", vec![])
@@ -84,17 +84,17 @@ fn text_goes_in_or_out_by_which_side_its_put() {
     let mut t = text("abc אבג def");
     let id = mark(&mut t, "אבג", Rtl);
     // Inside is inside, whatever the script: nothing looks at it again.
-    t.insert(6, "q").unwrap();
+    let _ = t.insert(6, "q").unwrap();
     assert_eq!(shown(&t), [one("אqבג", Rtl, None)]);
     // At its end: outside, unless it's said to be in.
-    t.insert(11, "X").unwrap();
+    let _ = t.insert(11, "X").unwrap();
     assert_eq!(shown(&t), [one("אqבג", Rtl, None)]);
-    t.insert_in(11, "ד", id).unwrap();
+    let _ = t.insert_in(11, "ד", id).unwrap();
     assert_eq!(shown(&t), [one("אqבגד", Rtl, None)]);
     assert_eq!(t.to_string(), "abc אqבגדX def");
     // And at its start.
-    t.insert(4, "Y").unwrap();
-    t.insert_in(5, "ה", id).unwrap();
+    let _ = t.insert(4, "Y").unwrap();
+    let _ = t.insert_in(5, "ה", id).unwrap();
     assert_eq!(shown(&t), [one("האqבגד", Rtl, None)]);
     assert_eq!(t.to_string(), "abc YהאqבגדX def");
     // Somewhere it doesn't reach, it can't be in.
@@ -122,9 +122,9 @@ fn isolates_nest() {
     let mut t = text("אבג");
     let outer = mark(&mut t, "אבג", Rtl);
     let inner = mark(&mut t, "בג", Ltr);
-    t.insert_in(6, "1", inner).unwrap();
-    t.insert_in(7, "2", outer).unwrap();
-    t.insert(8, "3").unwrap();
+    let _ = t.insert_in(6, "1", inner).unwrap();
+    let _ = t.insert_in(7, "2", outer).unwrap();
+    let _ = t.insert(8, "3").unwrap();
     assert_eq!(
         shown(&t),
         [one("אבג12", Rtl, None), one("בג1", Ltr, Some("אבג12"))]
@@ -137,9 +137,9 @@ fn marking_an_isolates_own_range_sets_its_direction() {
     let mut t = text("abc אבג def");
     let id = mark(&mut t, "אבג", Rtl);
     // The same direction again: nothing to do.
-    assert_eq!(t.mark_isolate(4..10, Rtl), Ok((id, vec![])));
+    assert_eq!(t.mark_isolate(4..10, Rtl).map(|(id, c)| (id, c.edits)), Ok((id, vec![])));
     // The other: the same isolate, turned round. Not a second one in it.
-    assert_eq!(t.mark_isolate(4..10, Ltr), Ok((id, vec![Edit::Isolates])));
+    assert_eq!(t.mark_isolate(4..10, Ltr).map(|(id, c)| (id, c.edits)), Ok((id, vec![Edit::Isolates])));
     assert_eq!(
         t.isolates(),
         [Isolate {
@@ -176,13 +176,13 @@ fn deleting_text_takes_an_isolate_only_whole() {
     let mut t = text("abc אבג def");
     let id = mark(&mut t, "אבג", Rtl);
     // Part of it, and what's left is still it.
-    assert_eq!(t.delete(2..6), Ok(vec![Edit::Delete { range: 2..6 }]));
+    assert_eq!(t.delete(2..6).map(|c| c.edits), Ok(vec![Edit::Delete { range: 2..6 }]));
     assert_eq!(
         (t.to_string().as_str(), shown(&t)),
         ("abבג def", vec![one("בג", Rtl, None)])
     );
     assert_eq!(t.isolates()[0].id, id);
-    t.delete(4..7).unwrap();
+    let _ = t.delete(4..7).unwrap();
     assert_eq!(
         (t.to_string().as_str(), shown(&t)),
         ("abבdef", vec![one("ב", Rtl, None)])
@@ -190,18 +190,18 @@ fn deleting_text_takes_an_isolate_only_whole() {
     // All of it, and it's gone, markers and all: text there now is in
     // nothing.
     assert_eq!(
-        t.delete(2..4),
+        t.delete(2..4).map(|c| c.edits),
         Ok(vec![Edit::Delete { range: 2..4 }, Edit::Isolates])
     );
     assert_eq!(t.isolates(), []);
-    t.insert(2, "ג").unwrap();
+    let _ = t.insert(2, "ג").unwrap();
     assert_eq!(t.isolates(), []);
     assert_eq!(t.insert_in(2, "x", id), Err(TextError::NoSuchIsolate(id)));
     // A range over a whole isolate and more takes it too.
     let mut t = text("abc אבג def");
     mark(&mut t, "אבג", Rtl);
     assert_eq!(
-        t.delete(1..12),
+        t.delete(1..12).map(|c| c.edits),
         Ok(vec![Edit::Delete { range: 1..12 }, Edit::Isolates])
     );
     assert_eq!((t.to_string().as_str(), t.isolates()), ("aef", vec![]));
@@ -212,7 +212,7 @@ fn moved_text_keeps_its_direction() {
     let mut t = text("abc אבג def");
     let id = mark(&mut t, "אבג", Rtl);
     // All of an isolate, moved: the isolate goes with it.
-    t.move_text(4..10, 0).unwrap();
+    let _ = t.move_text(4..10, 0).unwrap();
     assert_eq!(t.to_string(), "אבגabc  def");
     assert_eq!(
         t.isolates(),
@@ -225,7 +225,7 @@ fn moved_text_keeps_its_direction() {
     );
     // Part of it, moved out: the rest is still it, and the part is an
     // isolate of its own, set as it was.
-    let edits = t.move_text(0..2, 11).unwrap();
+    let edits = t.move_text(0..2, 11).unwrap().edits;
     assert_eq!(t.to_string(), "בגabc  אdef");
     assert_eq!(shown(&t), [one("בג", Rtl, None), one("א", Rtl, None)]);
     assert_eq!(t.isolates()[0].id, id);
@@ -233,13 +233,13 @@ fn moved_text_keeps_its_direction() {
     // Moved about inside its isolate, it needs none.
     let mut t = text("abc אבג def");
     mark(&mut t, "אבג", Rtl);
-    t.move_text(4..6, 10).unwrap();
+    let _ = t.move_text(4..6, 10).unwrap();
     assert_eq!(shown(&t), [one("בגא", Rtl, None)]);
     // Nor moved into one that runs the same way.
     let mut t = text("אבג abc דהו");
     mark(&mut t, "אבג", Rtl);
     mark(&mut t, "דהו", Rtl);
-    t.move_text(0..2, 13).unwrap();
+    let _ = t.move_text(0..2, 13).unwrap();
     assert_eq!(t.to_string(), "בג abc דאהו");
     assert_eq!(shown(&t), [one("בג", Rtl, None), one("דאהו", Rtl, None)]);
 }
@@ -250,21 +250,21 @@ fn a_move_over_an_isolates_edge_leaves_the_edge() {
     // stays, so the isolate neither stretches nor breaks.
     let mut t = text("abc אבג def");
     let id = mark(&mut t, "אבג", Rtl);
-    t.move_text(2..6, 14).unwrap();
+    let _ = t.move_text(2..6, 14).unwrap();
     assert_eq!(t.to_string(), "abבג defc א");
     assert_eq!(shown(&t), [one("בג", Rtl, None), one("א", Rtl, None)]);
     assert_eq!(t.isolates()[0].id, id);
     // The same, moved earlier.
     let mut t = text("abc אבג def");
     let id = mark(&mut t, "אבג", Rtl);
-    t.move_text(8..12, 0).unwrap();
+    let _ = t.move_text(8..12, 0).unwrap();
     assert_eq!(t.to_string(), "ג dabc אבef");
     assert_eq!(shown(&t), [one("ג", Rtl, None), one("אב", Rtl, None)]);
     assert_eq!(t.isolates()[1].id, id);
     // A whole isolate and text either side: it goes as it is.
     let mut t = text("abc אבג def");
     let id = mark(&mut t, "אבג", Rtl);
-    t.move_text(2..12, 0).unwrap();
+    let _ = t.move_text(2..12, 0).unwrap();
     assert_eq!(t.to_string(), "c אבג dabef");
     assert_eq!(
         t.isolates(),
@@ -289,7 +289,7 @@ fn two_isolates_made_at_once_over_the_same_text_cross() {
     let mut edits = Vec::new();
     for m in b.receive(&a.hello()).unwrap().reply {
         for back in a.receive(&m).unwrap().reply {
-            edits.extend(b.receive(&back).unwrap().edits);
+            edits.extend(b.receive(&back).unwrap().changes.edits);
         }
     }
     sync(&mut a, &mut b);
@@ -319,9 +319,9 @@ fn two_isolates_made_at_once_over_the_same_text_cross() {
         (a.isolates(), a.lost_isolates())
     );
     // Its writer clears it away and marks what it meant again.
-    assert_eq!(b.remove_isolate(second), Ok(vec![Edit::Isolates]));
+    assert_eq!(b.remove_isolate(second).map(|c| c.edits), Ok(vec![Edit::Isolates]));
     assert_eq!(b.lost_isolates(), []);
-    b.mark_isolate(11..17, Rtl).unwrap();
+    let _ = b.mark_isolate(11..17, Rtl).unwrap();
     sync(&mut a, &mut b);
     assert_eq!(shown(&a), [one("אבג ", Rtl, None), one("דהו", Rtl, None)]);
     assert_eq!((b.isolates(), a.lost_isolates()), (a.isolates(), vec![]));
@@ -337,16 +337,16 @@ fn every_replica_has_them() {
     assert_eq!(b.isolates(), a.isolates());
     // One types at its end inside, the other at the same place outside,
     // at the same time: both keep what they meant.
-    a.insert_in(10, "ד", id).unwrap();
-    b.insert(10, "X").unwrap();
+    let _ = a.insert_in(10, "ד", id).unwrap();
+    let _ = b.insert(10, "X").unwrap();
     sync(&mut a, &mut b);
     assert_eq!(a.to_string(), "abc אבגדX def");
     assert_eq!(b.to_string(), a.to_string());
     assert_eq!(shown(&a), [one("אבגד", Rtl, None)]);
     assert_eq!(b.isolates(), a.isolates());
     // One removes it while the other types in it: the text stays.
-    a.remove_isolate(id).unwrap();
-    b.insert(6, "q").unwrap();
+    let _ = a.remove_isolate(id).unwrap();
+    let _ = b.insert(6, "q").unwrap();
     sync(&mut a, &mut b);
     assert_eq!(
         (a.to_string().as_str(), a.isolates()),
@@ -364,7 +364,7 @@ fn what_another_writer_does_to_them_is_an_edit() {
     let mut edits = Vec::new();
     for m in b.receive(&a.hello()).unwrap().reply {
         for back in a.receive(&m).unwrap().reply {
-            edits.extend(b.receive(&back).unwrap().edits);
+            edits.extend(b.receive(&back).unwrap().changes.edits);
         }
     }
     assert!(edits.contains(&Edit::Isolates), "{edits:?}");
@@ -387,7 +387,7 @@ fn a_file_keeps_them() {
     assert_eq!(back.isolates(), t.isolates());
     // And it's still an isolate to type in.
     let word = back.isolates()[1].clone();
-    back.insert_in(word.range.end, "d", word.id).unwrap();
+    let _ = back.insert_in(word.range.end, "d", word.id).unwrap();
     assert_eq!(shown(&back)[1], one("abcd", Ltr, Some("אבג abcd דהו")));
     // A text with none is written as it always was.
     let mut plain = Vec::new();
@@ -395,7 +395,7 @@ fn a_file_keeps_them() {
     let mut marked = Vec::new();
     let mut m = text("abc אבג def");
     let id = mark(&mut m, "אבג", Rtl);
-    m.remove_isolate(id).unwrap();
+    let _ = m.remove_isolate(id).unwrap();
     m.save(&mut marked);
     assert!(
         marked.len() > plain.len(),
@@ -417,7 +417,7 @@ fn anchors_and_sections_count_text_not_markers() {
     );
     assert_eq!(t.sections()[0].at, 15);
     assert_eq!(t.section_range(section), Some(15..19));
-    t.insert(0, "xx").unwrap();
+    let _ = t.insert(0, "xx").unwrap();
     assert_eq!(
         (t.position(&before), t.position(&after)),
         (Some(13), Some(13))
@@ -464,7 +464,7 @@ fn find_isolates(t: &mut Text) {
     }
     for (range, level) in found {
         let direction = if level % 2 == 1 { Rtl } else { Ltr };
-        t.mark_isolate(range, direction).unwrap();
+        let _ = t.mark_isolate(range, direction).unwrap();
     }
 }
 
@@ -628,12 +628,12 @@ proptest! {
                     let mut next_a = Vec::new();
                     for m in to_b.drain(..) {
                         let got = b.receive(&m).unwrap();
-                        apply(&mut editors[1], &got.edits);
+                        apply(&mut editors[1], &got.changes.edits);
                         next_a.extend(got.reply);
                     }
                     for m in to_a.drain(..) {
                         let got = a.receive(&m).unwrap();
-                        apply(&mut editors[0], &got.edits);
+                        apply(&mut editors[0], &got.changes.edits);
                         to_b.extend(got.reply);
                     }
                     to_a = next_a;
@@ -649,7 +649,7 @@ proptest! {
                 };
                 let s = t.to_string();
                 let edits = match op {
-                    Do::Insert(_, at, text) => t.insert(boundary(&s, at), &text).unwrap(),
+                    Do::Insert(_, at, text) => t.insert(boundary(&s, at), &text).unwrap().edits,
                     Do::InsertIn(_, i, end, text) => {
                         let all = t.isolates();
                         if all.is_empty() {
@@ -657,7 +657,7 @@ proptest! {
                         } else {
                             let iso = &all[i % all.len()];
                             let at = if end { iso.range.end } else { iso.range.start };
-                            let edits = t.insert_in(at, &text, iso.id).unwrap();
+                            let edits = t.insert_in(at, &text, iso.id).unwrap().edits;
                             let now = t.isolates();
                             let grown = now.iter().find(|n| n.id == iso.id).expect("still there");
                             prop_assert_eq!(grown.range.len(), iso.range.len() + text.len());
@@ -666,22 +666,22 @@ proptest! {
                     }
                     Do::Delete(_, x, y) => {
                         let (x, y) = (boundary(&s, x), boundary(&s, y));
-                        t.delete(x.min(y)..x.max(y)).unwrap()
+                        t.delete(x.min(y)..x.max(y)).unwrap().edits
                     }
                     Do::Move(_, x, y, to) => {
                         let (x, y, to) = (boundary(&s, x), boundary(&s, y), boundary(&s, to));
-                        t.move_text(x.min(y)..x.max(y), to).unwrap()
+                        t.move_text(x.min(y)..x.max(y), to).unwrap().edits
                     }
                     Do::Mark(_, x, y, rtl) => {
                         let (x, y) = (boundary(&s, x), boundary(&s, y));
                         match t.mark_isolate(x.min(y)..x.max(y), if rtl { Rtl } else { Ltr }) {
-                            Ok((_, edits)) => edits,
+                            Ok((_, edits)) => edits.edits,
                             Err(_) => Vec::new(),
                         }
                     }
                     Do::Remove(_, i) => {
                         let all = t.isolates();
-                        if all.is_empty() { Vec::new() } else { t.remove_isolate(all[i % all.len()].id).unwrap() }
+                        if all.is_empty() { Vec::new() } else { t.remove_isolate(all[i % all.len()].id).unwrap().edits }
                     }
                     Do::Sync => unreachable!(),
                 };

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 053d6ec59cb238d2943b33e6bf358334ba68e9f472ae1a0fd2be5ea91f373d77 # shrinks to acts = [Hello(0, 1), Type(0, 1313555, "duk"), Set(0, 7019679356087651596, 0, 179), Set(0, 253875364713496290, 2, 142), Deliver(8314591555347079213, false), Hello(0, 1), Deliver(17574920899260985832, false), Deliver(2658279351931122844, false), Type(0, 3904143662461861748, "é"), Delete(0, 1429326254405405808, 14932173167525563403), Delete(1, 3016772799655531435, 12640437466113116141), Type(2, 5899531945857266050, "rig"), Deliver(5933589962255305168, true), Deliver(9093671145192343193, false), Delete(2, 14975708779401909064, 628273673720780722), Type(0, 741975141022944197, "énv"), Set(2, 12415958719074045257, 1, 25), Set(2, 3169400618892775221, 0, 118), Deliver(6553685292986234668, false)]
