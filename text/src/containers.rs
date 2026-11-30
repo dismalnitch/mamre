@@ -34,14 +34,14 @@ impl MapId {
     pub const ROOT: MapId = MapId(None);
 }
 
-/// What a map key holds.
+/// What a map key or a list's item holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Held {
     /// A plain value: never [`Value::Ref`] or [`Value::New`].
     Value(Value),
     /// A text of its own.
     Text(TextId),
-    /// A map of its own.
+    /// A map of its own: in a list, a tree's node (#71).
     Map(MapId),
     /// A list of its own (#82).
     List(ListId),
@@ -201,10 +201,32 @@ impl<M: Measure> Text<M> {
             } else if let Some(t) = self.log.target(lv) {
                 if self.log.container_kind(t) == Some(ContainerKind::List) {
                     lists.insert(t);
+                    if self.log.is_node(lv) {
+                        self.trees = true;
+                    }
                 } else {
                     dirty.insert(t);
                 }
             }
+        }
+        // A node (#71) that moved, left or joined the tree changed the
+        // lists it left and joined, whichever list the events were in.
+        if self.trees && !lists.is_empty() {
+            let placed = self.log.placement(self.log.version());
+            for (node, at) in &placed {
+                if self.placed.get(node) != Some(at) {
+                    lists.insert(at.list);
+                    if let Some(was) = self.placed.get(node) {
+                        lists.insert(was.list);
+                    }
+                }
+            }
+            for (node, was) in &self.placed {
+                if !placed.contains_key(node) {
+                    lists.insert(was.list);
+                }
+            }
+            self.placed = placed;
         }
         let mut texts = Vec::new();
         for t in dirty {
@@ -336,11 +358,78 @@ impl<M: Measure> Text<M> {
     }
 
     /// List `list`'s items, in order, each once: its id (the same through
-    /// every move) and its value. `None` if it isn't one of this
-    /// document's.
-    pub fn list(&self, list: ListId) -> Option<Vec<(ItemId, Value)>> {
+    /// every move) and what it holds: a plain value, or a tree's node
+    /// (#71), [`Held::Map`], whose item id is the same in every list.
+    /// `None` if it isn't one of this document's.
+    pub fn list(&self, list: ListId) -> Option<Vec<(ItemId, Held)>> {
         let items = self.check_list(list).ok()?;
-        Some(items.into_iter().map(|(i, v)| (ItemId(i), v)).collect())
+        Some(
+            items
+                .into_iter()
+                .map(|(i, v)| match v {
+                    Value::New(_) | Value::Ref(_) if self.log.is_node(i) => (ItemId(i), Held::Map(MapId(Some(i)))),
+                    v => (ItemId(i), Held::Value(v)),
+                })
+                .collect(),
+        )
+    }
+
+    /// Puts a new tree node (#71) in list `list` at index `index`: an
+    /// empty map, its id. Its fields are its keys; its children are the
+    /// nodes in a list among them. A step of its own, as any edit is.
+    pub fn add_node(&mut self, list: ListId, index: usize) -> Result<(MapId, Changes), TextError> {
+        let len = self.check_list(list)?.len();
+        if index > len {
+            return Err(TextError::IndexOutOfBounds { index, len });
+        }
+        self.write(|t| {
+            let v = t.log.list_insert(list.0, t.me, t.books.version(), index, vec![Value::New(ContainerKind::Map)]);
+            Ok((MapId(Some(v[0])), v))
+        })
+    }
+
+    /// Where tree node `node` is (#71): its list and its index there.
+    /// `None` if it isn't in the tree.
+    pub fn node_place(&self, node: MapId) -> Option<(ListId, usize)> {
+        let n = node.0.filter(|&n| self.log.is_node(n))?;
+        let version = self.books.version();
+        let at = *self.log.placement(version).get(&n)?;
+        let index = self
+            .log
+            .list_places(at.list, version)
+            .iter()
+            .filter(|p| p.shown)
+            .position(|p| p.place == at.place)?;
+        Some((ListId(at.list), index))
+    }
+
+    /// The node over list `list`'s nodes (#71): the node whose fields
+    /// hold it. `None` for a list of roots, or no list.
+    pub fn list_parent(&self, list: ListId) -> Option<MapId> {
+        self.check_list(list).ok()?;
+        self.log.list_owner(list.0).map(|n| MapId(Some(n)))
+    }
+
+    /// Moves tree node `node` to index `index` of list `list` (#71): to
+    /// another parent, or within its own list as
+    /// [`list_move`](Self::list_move) does (`index` counting the list
+    /// without it). Never under itself. Of moves of one node made at once,
+    /// the latest wins; one that would put a node under itself, made at
+    /// once with others, is skipped everywhere, and the node stays where
+    /// it was.
+    pub fn move_node(&mut self, node: MapId, list: ListId, index: usize) -> Result<Changes, TextError> {
+        let len = self.check_list(list)?.len();
+        let (from, _) = self.node_place(node).ok_or(TextError::NotANode(node))?;
+        let n = node.0.expect("a node is a map made in a list");
+        if !self.log.can_place(n, list.0, self.books.version()) {
+            return Err(TextError::UnderItself);
+        }
+        let len = if from == list { len - 1 } else { len };
+        if index > len {
+            return Err(TextError::IndexOutOfBounds { index, len });
+        }
+        self.write(|t| Ok(((), t.log.tree_move(n, t.me, t.books.version(), list.0, index))))
+            .map(|(_, c)| c)
     }
 
     /// Puts `values` in list `list` at index `index`, before the item
@@ -358,7 +447,8 @@ impl<M: Measure> Text<M> {
             .map(|(_, c)| c)
     }
 
-    /// Takes item `index` out of list `list`.
+    /// Takes item `index` out of list `list`. A tree's node (#71) is taken
+    /// out of the tree, with what's under it.
     pub fn list_remove(&mut self, list: ListId, index: usize) -> Result<Changes, TextError> {
         let len = self.check_list(list)?.len();
         if index >= len {

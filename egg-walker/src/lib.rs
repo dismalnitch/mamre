@@ -97,6 +97,7 @@ pub mod runs;
 // without moves.
 #[allow(dead_code)]
 mod simple;
+mod tree;
 pub mod sync;
 mod undo;
 mod value;
@@ -115,5 +116,6 @@ pub use map::Written;
 pub use oplog::{AgentId, Aside, CommentState, Copied, Event, Lv, Op, OpLog};
 pub use outline::{Ambiguity, Next, Policies, Policy, Resolution, Section, Start};
 pub use ranges::AuthorRange;
+pub use tree::Placed;
 pub use value::{ContainerKind, Value};
 pub use walk::{Change, Sequence};

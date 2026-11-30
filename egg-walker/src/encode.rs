@@ -50,7 +50,9 @@
 //!             8 remove:   key: one write to a map
 //!             9 values:   pos, count, then each value (see `value.rs`): a
 //!                         list's inserts (#82), as op 0 is a text's;
-//!                         only with a list target
+//!                         only with a list target. A new map among them
+//!                         (tag 9, kind 1) is a tree's node (#71), made by
+//!                         its insert; no other new container
 //!             (other kinds are reserved for other kinds of event)
 //! containers = only if a run has a target (#69): count, then each the
 //!             event that made the container, as a table ref
@@ -1234,10 +1236,16 @@ impl<'a, T: Clone> Planner<'a, T> {
             RawOp::Values { pos, values } => {
                 let pos = pos.checked_add(known).ok_or(DecodeError::Overflow)?;
                 let mut out = Vec::with_capacity(n);
-                for v in values.into_iter().skip(known) {
+                let start = self.next - n;
+                for (j, v) in values.into_iter().skip(known).enumerate() {
                     out.push(match v {
+                        // A tree's node (#71): a map, made by its insert.
+                        RawValue::Value(Value::New(ContainerKind::Map)) => {
+                            self.new_containers.insert(start + j, ContainerKind::Map);
+                            Value::New(ContainerKind::Map)
+                        }
                         RawValue::Value(Value::New(_)) => {
-                            return Err(DecodeError::Invalid("a new container in a list"));
+                            return Err(DecodeError::Invalid("a new text or list in a list"));
                         }
                         RawValue::Value(v) => v,
                         RawValue::Ref(r) => Value::Ref(self.resolve(r, first)?),

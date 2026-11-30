@@ -38,17 +38,36 @@ pub struct Place {
 
 impl<T: Clone> OpLog<T> {
     /// The item `place` is a place of: the insert its chain of copies
-    /// started from.
+    /// started from. For a tree's node (#71), the node, in whichever list:
+    /// the insert that made it, which a reference to it names.
     pub fn list_item(&self, mut place: Lv) -> Lv {
         while let Some(s) = self.source(place) {
             place = s;
         }
-        place
+        match self.list_value(place) {
+            Some(&Value::Ref(node)) if self.is_node(node) => node,
+            _ => place,
+        }
     }
 
     /// Every live place of list `list` at `version`, in order (#82), each
-    /// saying whether it shows.
+    /// saying whether it shows. A tree's node (#71) shows in the one list
+    /// the tree puts it in, at the place it puts it.
     pub fn list_places(&self, list: Lv, version: &[Lv]) -> Vec<Place> {
+        let mut places: Vec<Place> = self.places_by_list(list, version).into_iter().map(|(p, _)| p).collect();
+        if places.iter().any(|p| self.is_node(p.item)) {
+            let tree = self.placement(version);
+            for p in places.iter_mut().filter(|p| self.is_node(p.item)) {
+                p.shown = tree.get(&p.item).is_some_and(|at| at.place == p.place);
+            }
+        }
+        places
+    }
+
+    /// [`list_places`](Self::list_places) by this list alone, each with
+    /// when it came alive: a node shows here as any item does.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn places_by_list(&self, list: Lv, version: &[Lv]) -> Vec<(Place, (u64, (&str, u64)))> {
         let own = self.list_log(list);
         let mut books = Accountant::new();
         books.merge(&own, version);
@@ -106,6 +125,12 @@ impl<T: Clone> OpLog<T> {
             places[i].shown = true;
         }
         places
+            .into_iter()
+            .map(|p| {
+                let c = came(&p);
+                (p, c)
+            })
+            .collect()
     }
 
     /// Where an insert at index `index` of the items shown at `version`
@@ -136,8 +161,10 @@ impl<T: Clone> OpLog<T> {
     }
 
     /// Takes item `index` (of those shown at `parents`) out of list
-    /// `list`: every live place of it, so no other shows instead. Returns
-    /// the version after.
+    /// `list`: every live place of it, so no other shows instead. A tree's
+    /// node (#71) is taken out of every list it has a place in, the one it
+    /// shows at last, so an undo brings that one back last and it shows
+    /// there again. Returns the version after.
     pub fn list_remove(
         &mut self,
         list: Lv,
@@ -145,17 +172,60 @@ impl<T: Clone> OpLog<T> {
         parents: &[Lv],
         index: usize,
     ) -> Vec<Lv> {
-        let places = self.list_places(list, parents);
-        let item = places
+        let item = self.shown_item(list, parents, index);
+        if !self.is_node(item) {
+            return self.remove_places(list, agent, parents, item);
+        }
+        let mut places: Vec<(Lv, Place)> = Vec::new();
+        for l in self.lists(parents) {
+            places.extend(
+                self.list_places(l, parents)
+                    .into_iter()
+                    .filter(|p| p.item == item)
+                    .map(|p| (l, p)),
+            );
+        }
+        places.sort_by_key(|(_, p)| p.shown);
+        self.begin_group(agent);
+        let v = self.delete_places(agent, parents, &places);
+        self.end_group(agent);
+        v
+    }
+
+    /// The item shown at `index` of `list`.
+    fn shown_item(&self, list: Lv, version: &[Lv], index: usize) -> Lv {
+        self.list_places(list, version)
             .iter()
             .filter(|p| p.shown)
             .nth(index)
             .expect("an item at the index")
-            .item;
+            .item
+    }
+
+    /// Takes every live place of `item` out of `list` alone, the one shown
+    /// last.
+    fn remove_places(&mut self, list: Lv, agent: crate::AgentId, parents: &[Lv], item: Lv) -> Vec<Lv> {
+        let mut places: Vec<(Lv, Place)> = self
+            .list_places(list, parents)
+            .into_iter()
+            .filter(|p| p.item == item)
+            .map(|p| (list, p))
+            .collect();
+        places.sort_by_key(|(_, p)| p.shown);
+        self.delete_places(agent, parents, &places)
+    }
+
+    /// Deletes `places` (each in its list, at its position at `parents`),
+    /// in that order: an undo brings them back in the same order, so the
+    /// last comes alive last.
+    fn delete_places(&mut self, agent: crate::AgentId, parents: &[Lv], places: &[(Lv, Place)]) -> Vec<Lv> {
         let mut v = parents.to_vec();
-        // The last first, so the others stay where they are.
-        for p in places.iter().rev().filter(|p| p.item == item) {
-            v = self.add_list_delete(list, agent, &v, p.pos..p.pos + 1);
+        let mut gone: Vec<(Lv, usize)> = Vec::new();
+        for (l, p) in places {
+            let before = gone.iter().filter(|&&(gl, gp)| gl == *l && gp < p.pos).count();
+            let pos = p.pos - before;
+            v = self.add_list_delete(*l, agent, &v, pos..pos + 1);
+            gone.push((*l, p.pos));
         }
         v
     }
@@ -179,8 +249,9 @@ impl<T: Clone> OpLog<T> {
             .nth(from)
             .expect("an item at the index")
             .place;
+        let item = self.shown_item(list, parents, from);
         self.begin_group(agent);
-        let v = self.list_remove(list, agent, parents, from);
+        let v = self.remove_places(list, agent, parents, item);
         let pos = self.list_pos(list, &v, to);
         let v = self.add_list_paste(list, agent, &v, pos, &[shown]);
         self.end_group(agent);
