@@ -10,8 +10,10 @@
 //!         6 bytes:         length, the bytes
 //!         7 blob (#72):    a 32-byte hash
 //!         8 reference:     a ref: an item, a container, a tree node
-//!         9 new container: its kind (0 text, 1 map; 2 list and 3 tree
-//!                          reserved): the event holding it creates it
+//!         9 new container: its kind (0 text, 1 map, 2 list; 3 tree
+//!                          reserved, unused since #71 built trees of
+//!                          maps in lists): the event holding it creates
+//!                          it. In a list, only a map: a tree's node
 //! ```
 //!
 //! Tags a reader doesn't know are refused, as new op kinds are.
@@ -24,6 +26,9 @@ pub enum ContainerKind {
     Text,
     /// Keys to values, the latest write to a key winning (#70).
     Map,
+    /// A sequence of values (#82): inserts, deletes, undos and copies, as
+    /// a text's, with an item moved by a delete and a copy shown once.
+    List,
 }
 
 impl ContainerKind {
@@ -31,6 +36,7 @@ impl ContainerKind {
         match self {
             ContainerKind::Text => 0,
             ContainerKind::Map => 1,
+            ContainerKind::List => 2,
         }
     }
 
@@ -38,6 +44,7 @@ impl ContainerKind {
         match code {
             0 => Some(ContainerKind::Text),
             1 => Some(ContainerKind::Map),
+            2 => Some(ContainerKind::List),
             _ => None,
         }
     }

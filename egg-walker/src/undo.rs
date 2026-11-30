@@ -27,7 +27,7 @@ use std::ops::Range;
 
 use crate::accountant::Accountant;
 use crate::oplog::{AgentId, Aside, CommentState, Kind, Lv, Op, OpLog};
-use crate::value::Value;
+use crate::value::{ContainerKind, Value};
 use crate::walk::Change;
 
 /// A local writer's undo and redo stacks, by its steps' first seqs.
@@ -82,7 +82,12 @@ impl Accountant {
         let (made, version) = self.reverse(log, agent, step.clone());
         let h = self.history.entry(agent).or_default();
         h.undone.insert(step.start, made.clone());
-        h.undos.insert(made.start);
+        // An undo that made nothing (everything it would put back was
+        // written over since) is no step: its start is where this agent's
+        // next step starts, which mustn't be taken for an undo.
+        if !made.is_empty() {
+            h.undos.insert(made.start);
+        }
         h.redo.push(step.start);
         h.seen = made.end;
         Some(version)
@@ -122,6 +127,34 @@ impl Accountant {
         h.retired.insert(step);
         h.seen = made.end;
         Some(version)
+    }
+
+    /// The step [`make_undo`](Self::make_undo) would undo next for
+    /// `agent`, as a range of its seqs, without undoing it: for an undo
+    /// menu's "Undo Add highlight" (#84). Its open step, if any, isn't one
+    /// yet.
+    pub fn next_undo<T: Clone>(&self, log: &OpLog<T>, agent: AgentId) -> Option<Range<u64>> {
+        let empty = History::default();
+        let h = self.history.get(&agent).unwrap_or(&empty);
+        log.steps(agent).into_iter().rev().find(|s| {
+            s.start >= h.floor
+                && !h.undone.contains_key(&s.start)
+                && !h.undos.contains(&s.start)
+                && !h.retired.contains(&s.start)
+        })
+    }
+
+    /// The step [`make_redo`](Self::make_redo) would redo next for
+    /// `agent`, as a range of its seqs: the step an undo undid, not the
+    /// undo. `None` if there's nothing to redo, as after a new edit.
+    pub fn next_redo<T: Clone>(&self, log: &OpLog<T>, agent: AgentId) -> Option<Range<u64>> {
+        let h = self.history.get(&agent)?;
+        let steps = log.steps(agent);
+        if steps.iter().any(|s| s.start >= h.seen) {
+            return None;
+        }
+        let start = *h.redo.last()?;
+        steps.into_iter().find(|s| s.start == start)
     }
 
     /// Starts `agent`'s undo here: none of its steps so far is undone.
@@ -343,8 +376,35 @@ impl Accountant {
         for (link, s, e) in repinned {
             v = log.add_repin(agent, &v, link, s, e);
         }
-        for (text, evs) in texts {
-            v = self.reverse_text(log, agent, &now, v, text, &evs);
+        // Each container's reversed in the order the step last touched
+        // them, so what the step did last is put back last: the place a
+        // remove of a tree's node took last (#71) comes alive last, and
+        // shows again.
+        let mut texts: Vec<(Lv, Vec<Lv>)> = texts.into_iter().collect();
+        texts.sort_by_key(|(_, evs)| *evs.last().expect("a container the step touched"));
+        // The list items the step touched, to put back where they showed
+        // before it, once the step's own events are reversed.
+        let mut items = Vec::new();
+        for (c, evs) in &texts {
+            if log.container_kind(*c) == Some(ContainerKind::List) {
+                items.extend(log.items_touched(*c, evs, &now));
+            }
+        }
+        for (c, evs) in texts {
+            v = match log.container_kind(c) {
+                Some(ContainerKind::List) => {
+                    let own = log.list_log(c);
+                    self.reverse_text(log, &own, agent, &now, v, c, &evs)
+                }
+                _ => {
+                    let own = log.container_log(c);
+                    self.reverse_text(log, &own, agent, &now, v, c, &evs)
+                }
+            };
+        }
+        if !items.is_empty() {
+            let before = log.event(events[0]).parents;
+            v = log.put_back(agent, v, &before, &items);
         }
         if !writes.is_empty() {
             let before = log.event(events[0]).parents;
@@ -359,18 +419,19 @@ impl Accountant {
     /// deletes undone, its undeletes deleted again. Over the container's own
     /// books at `now`, the version before the undo. Returns the version
     /// after, from `v`.
-    fn reverse_text<T: Clone>(
+    #[allow(clippy::too_many_arguments)]
+    fn reverse_text<T: Clone, U: Clone>(
         &self,
         log: &mut OpLog<T>,
+        own: &OpLog<U>,
         agent: AgentId,
         now: &[Lv],
         mut v: Vec<Lv>,
         text: Lv,
         evs: &[Lv],
     ) -> Vec<Lv> {
-        let own = log.container_log(text);
         let mut books = Accountant::new();
-        books.merge(&own, now);
+        books.merge(own, now);
         let mut to_delete: BTreeSet<Lv> = BTreeSet::new();
         let mut to_undo: Vec<Lv> = Vec::new();
         for &e in evs {
@@ -380,7 +441,7 @@ impl Accountant {
                 }
                 Op::Delete { .. } => to_undo.push(e),
                 Op::Undelete { target } => {
-                    to_delete.insert(books.deleted_by(&own, target));
+                    to_delete.insert(books.deleted_by(own, target));
                 }
                 _ => unreachable!("a text container holds only inserts, deletes and undeletes"),
             }
@@ -399,7 +460,7 @@ impl Accountant {
                 first -= 1;
             }
             at.pop();
-            v = log.add_delete_in(text, agent, &v, first..last + 1);
+            v = log.delete_from(Some(text), agent, &v, first..last + 1);
         }
         if !to_undo.is_empty() {
             v = log.add_undo(agent, &v, to_undo);
@@ -408,7 +469,7 @@ impl Accountant {
     }
 
     /// The item delete `d` removed.
-    fn deleted_by<T: Clone>(&self, log: &OpLog<T>, d: Lv) -> Lv {
+    pub(crate) fn deleted_by<T: Clone>(&self, log: &OpLog<T>, d: Lv) -> Lv {
         if let Some(item) = self.identities().removed(d) {
             return item;
         }
@@ -472,16 +533,30 @@ fn reverse_writes<T: Clone>(
     writes: &[Lv],
     in_step: &HashSet<Lv>,
 ) -> Vec<Lv> {
-    let mut keys: BTreeMap<Option<Lv>, BTreeSet<String>> = BTreeMap::new();
+    // The step's last write to each key.
+    let mut keys: BTreeMap<Option<Lv>, BTreeMap<String, Lv>> = BTreeMap::new();
     for &w in writes {
         let (map, key, _) = log.write(w).expect("a map's write");
-        keys.entry(map).or_default().insert(key.to_string());
+        let last = keys.entry(map).or_default().entry(key.to_string()).or_insert(w);
+        *last = (*last).max(w);
     }
+    // What a write set, a new container named by its write.
+    let set = |log: &OpLog<T>, w: Lv| match log.write(w).expect("a map's write").2 {
+        Some(Value::New(_)) => Some(Value::Ref(w)),
+        other => other.cloned(),
+    };
     for (map, keys) in keys {
         let then = log.map_writes(map, now);
         let was = log.map_writes(map, before);
-        for key in keys {
-            if !then.get(&key).is_some_and(|w| in_step.contains(&w.by)) {
+        for (key, mine) in keys {
+            // Put back only what's still the step's: its write wins, or this
+            // agent's own undo or redo since put the step's value back (an
+            // undo of the step after it). Anyone else's write since stays.
+            let still = then.get(&key).is_some_and(|w| {
+                in_step.contains(&w.by)
+                    || (log.event(w.by).agent == agent && set(log, w.by) == set(log, mine))
+            });
+            if !still {
                 continue;
             }
             v = match was.get(&key) {

@@ -29,7 +29,9 @@
 //! text or a map of its own ([`OpLog::add_set`], [`OpLog::text_in`],
 //! [`OpLog::container_log`]). They share the one log: one order, one sync,
 //! one file and one undo history, with steps that span them. A map's key
-//! takes its latest write, and reports the ones it beat ([`Written`]).
+//! takes its latest write, and reports the ones it beat ([`Written`]). A
+//! list (#82) holds values in order, edited as a text is, and shows a
+//! moved item once ([`OpLog::list`], [`OpLog::list_move`], `list.rs`).
 //!
 //! - [`OpLog`]: every event a replica knows, and syncing them between logs.
 //! - [`OpLog::changes`]: the walk, from one version to another.
@@ -66,6 +68,7 @@
 //! would start from those and bring its own tree.
 
 mod accountant;
+mod action;
 mod anchors;
 mod comments;
 // Kept in the books' format until it's cleaned out (#20): always empty.
@@ -79,6 +82,7 @@ mod follow;
 pub mod file;
 mod ids;
 mod key;
+mod list;
 mod map;
 mod merge;
 mod oplog;
@@ -93,19 +97,25 @@ pub mod runs;
 // without moves.
 #[allow(dead_code)]
 mod simple;
+mod tree;
 pub mod sync;
 mod undo;
 mod value;
 mod walk;
 
 pub use accountant::Accountant;
+pub use action::Action;
+/// The JSON an [`Action`]'s data is (#84).
+pub use serde_json;
 pub use anchors::Anchors;
 pub use comments::Comment;
 pub use follow::{Follow, Pin, Touch, Touched};
 pub use ids::Identities;
+pub use list::Place;
 pub use map::Written;
 pub use oplog::{AgentId, Aside, CommentState, Copied, Event, Lv, Op, OpLog};
 pub use outline::{Ambiguity, Next, Policies, Policy, Resolution, Section, Start};
 pub use ranges::AuthorRange;
+pub use tree::Placed;
 pub use value::{ContainerKind, Value};
 pub use walk::{Change, Sequence};

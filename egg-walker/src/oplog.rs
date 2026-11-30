@@ -25,6 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
 
+use crate::action::Action;
 use crate::value::{ContainerKind, Value};
 
 /// What an event does, without its details.
@@ -41,6 +42,8 @@ pub(crate) enum Kind {
     /// A map's write (#70): a key set, or removed.
     Set,
     Remove,
+    /// A list's insert of a value (#82).
+    Values,
     /// Not the root text's (#69): an event in another container, or in the
     /// root map. The root text's walk passes over it, as over an aside.
     Elsewhere,
@@ -264,6 +267,9 @@ pub(crate) enum RunOp<T> {
     Set { key: String, value: Value },
     /// One write to a map: `key` removed.
     Remove { key: String },
+    /// Value `k` goes in at `pos + k` of a list (#82): typing forward, as
+    /// an insert's items do.
+    Values { pos: usize, values: Vec<Value> },
     /// `len` events that aren't a container's own, in its
     /// [`container_log`](OpLog::container_log): only their numbers matter.
     Foreign { len: usize },
@@ -273,6 +279,7 @@ impl<T> Run<T> {
     pub(crate) fn len(&self) -> usize {
         match &self.op {
             RunOp::Insert { items, .. } => items.len(),
+            RunOp::Values { values, .. } => values.len(),
             RunOp::Delete { len, .. } | RunOp::Undelete { len, .. } => *len,
             RunOp::Move { .. }
             | RunOp::Mark { .. }
@@ -306,6 +313,16 @@ pub struct OpLog<T> {
     /// after one end to the next are one step, undone as one. An agent's
     /// events after its last end are an open step.
     pub(crate) step_ends: Vec<BTreeSet<u64>>,
+    /// Per agent, the actions of its steps (#84), by the seq each ends at:
+    /// what the app says each was, set when the step is made, never
+    /// changed.
+    pub(crate) step_names: Vec<BTreeMap<u64, Action>>,
+    /// Per agent, the action its open step takes when it ends: this
+    /// replica's, never sent until then.
+    naming: Vec<Option<Action>>,
+    /// Per agent, the user it writes for (#84), once known: the first one
+    /// held, never changed.
+    pub(crate) users: Vec<Option<String>>,
     /// Per agent, how deep in [`begin_group`](Self::begin_group)s it is
     /// here: this replica's, never sent.
     depth: Vec<u32>,
@@ -326,6 +343,9 @@ impl<T> Default for OpLog<T> {
             spans: Vec::new(),
             frontier: Vec::new(),
             step_ends: Vec::new(),
+            step_names: Vec::new(),
+            naming: Vec::new(),
+            users: Vec::new(),
             depth: Vec::new(),
             lineage: BTreeMap::new(),
         }
@@ -348,6 +368,9 @@ impl<T: Clone> OpLog<T> {
         self.next_seq.push(0);
         self.spans.push(BTreeMap::new());
         self.step_ends.push(BTreeSet::new());
+        self.step_names.push(BTreeMap::new());
+        self.naming.push(None);
+        self.users.push(None);
         self.depth.push(0);
         id
     }
@@ -402,7 +425,9 @@ impl<T: Clone> OpLog<T> {
             &RunOp::Mark { pos, level } => Op::Mark { pos, level },
             &RunOp::Undo { target } => Op::Undo { target },
             RunOp::Aside(a) => Op::Aside(a.clone()),
-            RunOp::Set { .. } | RunOp::Remove { .. } | RunOp::Foreign { .. } => Op::Elsewhere,
+            RunOp::Set { .. } | RunOp::Remove { .. } | RunOp::Values { .. } | RunOp::Foreign { .. } => {
+                Op::Elsewhere
+            }
         }
     }
 
@@ -464,22 +489,37 @@ impl<T: Clone> OpLog<T> {
             spans: self.spans.clone(),
             frontier: self.frontier.clone(),
             step_ends: self.step_ends.clone(),
+            step_names: self.step_names.clone(),
+            naming: self.naming.clone(),
+            users: self.users.clone(),
             depth: self.depth.clone(),
             lineage,
         }
     }
 
     /// The kind of container event `lv` made (#69), if it made one: a map
-    /// write of a new container. `None` for an event this log doesn't
-    /// have.
+    /// write of a new container, or a list's insert of a new map (a tree's
+    /// node, #71; not a copy of one, which is a place of the same node).
+    /// `None` for an event this log doesn't have.
     pub fn container_kind(&self, lv: Lv) -> Option<ContainerKind> {
         if lv >= self.len() {
             return None;
         }
-        match &self.run_of(lv).op {
+        let run = self.run_of(lv);
+        match &run.op {
             RunOp::Set { value: Value::New(kind), .. } => Some(*kind),
+            RunOp::Values { values, .. } if self.source(lv).is_none() => match values[lv - run.start] {
+                Value::New(kind) => Some(kind),
+                _ => None,
+            },
             _ => None,
         }
+    }
+
+    /// Whether `lv` made a tree's node (#71): a map, made by a list's
+    /// insert.
+    pub fn is_node(&self, lv: Lv) -> bool {
+        self.container_kind(lv) == Some(ContainerKind::Map) && matches!(self.run_of(lv).op, RunOp::Values { .. })
     }
 
     /// Puts `items` in at `pos`, in a document at `parents`, as `agent`:
@@ -542,6 +582,128 @@ impl<T: Clone> OpLog<T> {
     pub fn add_remove(&mut self, map: Option<Lv>, agent: AgentId, parents: &[Lv], key: &str) -> Vec<Lv> {
         let op = RunOp::Remove { key: key.to_string() };
         self.add_write(map, agent, parents, op)
+    }
+
+    /// Puts `values` in at `pos` of list `list` (#82), in a document at
+    /// `parents`, as `agent`: one event per value, each after the last. A
+    /// [`Value::New`] map makes a tree's node (#71), whose id is its
+    /// event. Returns the version after.
+    pub fn add_list_insert(
+        &mut self,
+        list: Lv,
+        agent: AgentId,
+        parents: &[Lv],
+        pos: usize,
+        values: Vec<Value>,
+    ) -> Vec<Lv> {
+        assert_eq!(self.container_kind(list), Some(ContainerKind::List), "{list} isn't a list");
+        let lv = self.len();
+        for v in &values {
+            match v {
+                Value::New(ContainerKind::Map) => {}
+                Value::New(_) => panic!("a list makes maps (#71), not other containers"),
+                Value::Ref(r) => assert!(*r < lv, "a value names an earlier event"),
+                _ => {}
+            }
+        }
+        if values.is_empty() {
+            return normalize(parents.to_vec());
+        }
+        let seq = self.next_seq[agent.index()];
+        let n = values.len();
+        self.push_run(Some(list), agent, seq, normalize(parents.to_vec()), RunOp::Values { pos, values });
+        vec![lv + n - 1]
+    }
+
+    /// Removes the items in `range` of list `list` (#82): one event per
+    /// item.
+    pub fn add_list_delete(&mut self, list: Lv, agent: AgentId, parents: &[Lv], range: Range<usize>) -> Vec<Lv> {
+        assert_eq!(self.container_kind(list), Some(ContainerKind::List), "{list} isn't a list");
+        self.delete_from(Some(list), agent, parents, range)
+    }
+
+    /// Pastes into list `list` at `pos` copies of its inserts `sources`
+    /// (#82): new inserts of the same values, each remembering its source,
+    /// as a text's paste does. A move is a delete and a paste of what it
+    /// deleted, in one step.
+    pub fn add_list_paste(&mut self, list: Lv, agent: AgentId, parents: &[Lv], pos: usize, sources: &[Lv]) -> Vec<Lv> {
+        let values: Vec<Value> = sources
+            .iter()
+            .map(|&s| {
+                assert!(s < self.len() && self.target(s) == Some(list), "a paste's source {s} isn't in list {list}");
+                self.list_value(s).expect("a list's insert").clone()
+            })
+            .collect();
+        let first = self.len();
+        let version = self.add_list_insert(list, agent, parents, pos, values);
+        for (k, &s) in sources.iter().enumerate() {
+            self.note_source(first + k, s);
+        }
+        version
+    }
+
+    /// The value list insert `lv` put in, if it's one.
+    pub fn list_value(&self, lv: Lv) -> Option<&Value> {
+        let run = self.run_of(lv);
+        match &run.op {
+            RunOp::Values { values, .. } => Some(&values[lv - run.start]),
+            _ => None,
+        }
+    }
+
+    /// List `list`'s own log (#82), as [`container_log`](Self::container_log)
+    /// gives a text's: its inserts are inserts of values, and every other
+    /// event is [`Op::Elsewhere`], with the same numbers, parents, agents
+    /// and Lamport times.
+    pub fn list_log(&self, list: Lv) -> OpLog<Value> {
+        assert_eq!(self.container_kind(list), Some(ContainerKind::List), "{list} isn't a list");
+        let runs = self
+            .runs
+            .iter()
+            .map(|run| {
+                let own = |op: RunOp<Value>| (None, op);
+                let (target, op) = match &run.op {
+                    _ if run.target != Some(list) => (Some(list), RunOp::Foreign { len: run.len() }),
+                    RunOp::Values { pos, values } => own(RunOp::Insert {
+                        pos: *pos,
+                        items: values.clone(),
+                    }),
+                    &RunOp::Delete { pos, len } => own(RunOp::Delete { pos, len }),
+                    &RunOp::Undelete { target, len } => own(RunOp::Undelete { target, len }),
+                    &RunOp::Undo { target } => own(RunOp::Undo { target }),
+                    _ => unreachable!("a list holds value inserts, deletes and undeletes"),
+                };
+                Run {
+                    agent: run.agent,
+                    seq: run.seq,
+                    start: run.start,
+                    parents: run.parents.clone(),
+                    op,
+                    lamport: run.lamport,
+                    target,
+                }
+            })
+            .collect();
+        let lineage = self
+            .lineage
+            .iter()
+            .filter(|&(&first, _)| self.target(first) == Some(list))
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        OpLog {
+            agents: self.agents.clone(),
+            by_name: self.by_name.clone(),
+            next_seq: self.next_seq.clone(),
+            runs,
+            spans: self.spans.clone(),
+            frontier: self.frontier.clone(),
+            step_ends: self.step_ends.clone(),
+            step_names: self.step_names.clone(),
+            naming: self.naming.clone(),
+            users: self.users.clone(),
+            depth: self.depth.clone(),
+            lineage,
+        }
     }
 
     fn add_write(&mut self, map: Option<Lv>, agent: AgentId, parents: &[Lv], op: RunOp<T>) -> Vec<Lv> {
@@ -608,7 +770,7 @@ impl<T: Clone> OpLog<T> {
         self.delete_from(None, agent, parents, range)
     }
 
-    fn delete_from(&mut self, target: Option<Lv>, agent: AgentId, parents: &[Lv], range: Range<usize>) -> Vec<Lv> {
+    pub(crate) fn delete_from(&mut self, target: Option<Lv>, agent: AgentId, parents: &[Lv], range: Range<usize>) -> Vec<Lv> {
         let mut version = normalize(parents.to_vec());
         for _ in range.clone() {
             let seq = self.next_seq[agent.0 as usize];
@@ -901,6 +1063,50 @@ impl<T: Clone> OpLog<T> {
         }
     }
 
+    /// Says what `agent`'s open step is (#84): the step its events from
+    /// its last step end on make, which takes the action when it ends (at
+    /// the end of a group, say). A step that ends with no events in it
+    /// takes none. Saying it again before it ends replaces it; once it's
+    /// ended, it never changes.
+    pub fn name_step(&mut self, agent: AgentId, action: Action) {
+        self.naming[agent.index()] = Some(action);
+    }
+
+    /// Every writer's whole steps (#84), in this log's order of their last
+    /// events: who made each, its seqs, and its action if it has one. What
+    /// a history view lists ("Zach: Add highlight").
+    pub fn step_history(&self) -> Vec<(AgentId, Range<u64>, Option<&Action>)> {
+        let mut out: Vec<(Lv, AgentId, Range<u64>, Option<&Action>)> = Vec::new();
+        for a in 0..self.agents.len() {
+            let agent = AgentId(a as u32);
+            for seqs in self.steps(agent) {
+                let last = self.find(agent, seqs.end - 1).expect("a step ends at an event");
+                let action = self.step_name(agent, seqs.end - 1);
+                out.push((last, agent, seqs, action));
+            }
+        }
+        out.sort_by_key(|&(last, ..)| last);
+        out.into_iter().map(|(_, a, s, n)| (a, s, n)).collect()
+    }
+
+    /// The action of `agent`'s step that ends at seq `end`, if it has one.
+    pub fn step_name(&self, agent: AgentId, end: u64) -> Option<&Action> {
+        self.step_names[agent.index()].get(&end)
+    }
+
+    /// Says `agent` writes for `user` (#84), if nothing's said so yet:
+    /// whether this is what's held now. The first one held stays, here
+    /// and wherever this log's events go.
+    pub fn set_user(&mut self, agent: AgentId, user: &str) -> bool {
+        let held = self.users[agent.index()].get_or_insert_with(|| user.to_string());
+        held == user
+    }
+
+    /// The user `agent` writes for, if known (#84).
+    pub fn user(&self, agent: AgentId) -> Option<&str> {
+        self.users[agent.index()].as_deref()
+    }
+
     /// Whether `agent` is inside a group here.
     pub fn in_group(&self, agent: AgentId) -> bool {
         self.depth[agent.index()] > 0
@@ -912,8 +1118,12 @@ impl<T: Clone> OpLog<T> {
         let Some(last) = self.next_seq[a].checked_sub(1) else {
             return;
         };
+        let name = self.naming[a].take();
         if self.step_ends[a].last().is_none_or(|&e| e < last) {
             self.step_ends[a].insert(last);
+            if let Some(name) = name {
+                self.step_names[a].insert(last, name);
+            }
         }
     }
 
@@ -1017,10 +1227,23 @@ impl<T: Clone> OpLog<T> {
                     }),
                 }),
                 RunOp::Remove { key } => Some(RunOp::Remove { key: key.clone() }),
+                RunOp::Values { pos, values } => {
+                    let value = values[lv - run.start].clone().map(|r| {
+                        self.local(other, r).expect("what a value names arrives before it")
+                    });
+                    Some(RunOp::Values {
+                        pos: pos + (lv - run.start),
+                        values: vec![value],
+                    })
+                }
                 _ => None,
             };
             if let Some(op) = write {
-                self.push_run(target, agent, seq, normalize(parents), op);
+                let new = self.push_run(target, agent, seq, normalize(parents), op);
+                if let Some(s) = other.source(lv) {
+                    let s = self.local(other, s).expect("a paste's source arrives before it");
+                    self.note_source(new, s);
+                }
                 added += 1;
                 continue;
             }
@@ -1052,6 +1275,14 @@ impl<T: Clone> OpLog<T> {
             let agent = self.agent(&other.agents[a]);
             let have = self.next_seq[agent.index()];
             self.step_ends[agent.index()].extend(ends.iter().copied().filter(|&s| s < have));
+            for (&end, name) in other.step_names[a].range(..have) {
+                self.step_names[agent.index()].entry(end).or_insert_with(|| name.clone());
+            }
+            if let Some(user) = &other.users[a]
+                && have > 0
+            {
+                self.set_user(agent, user);
+            }
         }
         added
     }
@@ -1087,14 +1318,18 @@ impl<T: Clone> OpLog<T> {
             _ => target,
         };
         if let Some(c) = target {
-            assert!(
-                self.container_kind(c) == Some(ContainerKind::Text),
-                "event edits {c}, which isn't a text container"
-            );
-            assert!(
-                matches!(op, Op::Insert { .. } | Op::Delete { .. } | Op::Undelete { .. }),
-                "only inserts, deletes and undeletes edit a text container so far"
-            );
+            match self.container_kind(c) {
+                Some(ContainerKind::Text) => assert!(
+                    matches!(op, Op::Insert { .. } | Op::Delete { .. } | Op::Undelete { .. }),
+                    "only inserts, deletes and undeletes edit a text container so far"
+                ),
+                // A list's inserts are values (`add_list_insert`).
+                Some(ContainerKind::List) => assert!(
+                    matches!(op, Op::Delete { .. } | Op::Undelete { .. }),
+                    "a list's own events are value inserts, deletes and undeletes"
+                ),
+                _ => panic!("event edits {c}, which isn't a text or a list"),
+            }
         }
         let lv = self.len();
         assert!(
@@ -1242,6 +1477,7 @@ impl<T> OpLog<T> {
         let lv = self.len();
         let len = match &op {
             RunOp::Insert { items, .. } => items.len(),
+            RunOp::Values { values, .. } => values.len(),
             RunOp::Delete { len, .. } | RunOp::Foreign { len } => *len,
             RunOp::Move { .. } | RunOp::Mark { .. } | RunOp::Set { .. } | RunOp::Remove { .. } => 1,
             RunOp::Undelete { .. } | RunOp::Undo { .. } => {
@@ -1266,6 +1502,7 @@ impl<T> OpLog<T> {
                         *pos == p + items.len()
                     }
                     (RunOp::Delete { pos: p, .. }, RunOp::Delete { pos, .. }) => pos == p,
+                    (RunOp::Values { pos: p, values }, RunOp::Values { pos, .. }) => *pos == p + values.len(),
                     _ => false,
                 }
         });
@@ -1276,6 +1513,7 @@ impl<T> OpLog<T> {
                     items.extend(more)
                 }
                 (RunOp::Delete { len: l, .. }, RunOp::Delete { .. }) => *l += len,
+                (RunOp::Values { values, .. }, RunOp::Values { values: more, .. }) => values.extend(more),
                 _ => unreachable!("checked above"),
             }
             let span = self.spans[agent.index()]
@@ -1336,7 +1574,7 @@ impl<T> OpLog<T> {
     /// extending the last piece of lineage if it can: a piece's sources
     /// are all before its first event, and in one run.
     pub(crate) fn note_source(&mut self, lv: Lv, source: Lv) {
-        debug_assert!(source < lv && matches!(self.run_of(source).op, RunOp::Insert { .. }));
+        debug_assert!(source < lv && matches!(self.run_of(source).op, RunOp::Insert { .. } | RunOp::Values { .. }));
         if let Some((&first, &(from, len))) = self.lineage.iter().next_back()
             && first + len == lv
             && from + len == source
@@ -1349,7 +1587,8 @@ impl<T> OpLog<T> {
         self.lineage.insert(lv, (source, 1));
     }
 
-    pub(crate) fn agent_by_name(&self, name: &str) -> Option<AgentId> {
+    /// The agent with this name, if this log has one.
+    pub fn agent_by_name(&self, name: &str) -> Option<AgentId> {
         self.by_name.get(name).copied()
     }
 
@@ -1477,6 +1716,7 @@ impl<T> OpLog<T> {
             RunOp::Aside(_) => Kind::Aside,
             RunOp::Set { .. } => Kind::Set,
             RunOp::Remove { .. } => Kind::Remove,
+            RunOp::Values { .. } => Kind::Values,
             RunOp::Foreign { .. } => Kind::Elsewhere,
         }
     }
