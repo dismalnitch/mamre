@@ -1015,6 +1015,16 @@ impl<T: Clone> OpLog<T> {
             }
             at += span.len();
         }
+        // Nor from a range move on (#61): a fresh start has one record per
+        // item, and after a range move an item has two (see `conflict`).
+        let mut at = 0;
+        for (span, _) in order {
+            if let Some(k) = span.clone().position(|lv| self.kind(lv) == Kind::Move) {
+                forbidden.push(at + k..usize::MAX);
+                break;
+            }
+            at += span.len();
+        }
         without(candidates, forbidden)
     }
 }

@@ -1575,7 +1575,18 @@ impl<T> OpLog<T> {
                             .is_none_or(|d| replayed.binary_search(&d).is_ok())
                     })
                 };
-                if self.all_include(&replayed, &base) && undoes_replayed() {
+                // A window starts from one record per item (`copies.rs`),
+                // but after a range move an item has two: its original,
+                // where the move took it from, and the copy. A later move
+                // can take its spot from the original, so a window starting
+                // after a range move can read differently from the full
+                // history (#61). So the base is before every range move:
+                // histories with them, made before #68, merge from the
+                // start, exact by construction.
+                let before_range_moves = || {
+                    base.is_empty() || !self.runs.iter().any(|r| matches!(r.op, RunOp::Move { .. }) && self.contains(&base, r.start))
+                };
+                if self.all_include(&replayed, &base) && undoes_replayed() && before_range_moves() {
                     let mut old = Vec::new();
                     let mut new = Vec::new();
                     for &(lv, side) in &visited {
