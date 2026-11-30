@@ -25,6 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
 
+use crate::action::Action;
 use crate::value::{ContainerKind, Value};
 
 /// What an event does, without its details.
@@ -312,6 +313,16 @@ pub struct OpLog<T> {
     /// after one end to the next are one step, undone as one. An agent's
     /// events after its last end are an open step.
     pub(crate) step_ends: Vec<BTreeSet<u64>>,
+    /// Per agent, the actions of its steps (#84), by the seq each ends at:
+    /// what the app says each was, set when the step is made, never
+    /// changed.
+    pub(crate) step_names: Vec<BTreeMap<u64, Action>>,
+    /// Per agent, the action its open step takes when it ends: this
+    /// replica's, never sent until then.
+    naming: Vec<Option<Action>>,
+    /// Per agent, the user it writes for (#84), once known: the first one
+    /// held, never changed.
+    pub(crate) users: Vec<Option<String>>,
     /// Per agent, how deep in [`begin_group`](Self::begin_group)s it is
     /// here: this replica's, never sent.
     depth: Vec<u32>,
@@ -332,6 +343,9 @@ impl<T> Default for OpLog<T> {
             spans: Vec::new(),
             frontier: Vec::new(),
             step_ends: Vec::new(),
+            step_names: Vec::new(),
+            naming: Vec::new(),
+            users: Vec::new(),
             depth: Vec::new(),
             lineage: BTreeMap::new(),
         }
@@ -354,6 +368,9 @@ impl<T: Clone> OpLog<T> {
         self.next_seq.push(0);
         self.spans.push(BTreeMap::new());
         self.step_ends.push(BTreeSet::new());
+        self.step_names.push(BTreeMap::new());
+        self.naming.push(None);
+        self.users.push(None);
         self.depth.push(0);
         id
     }
@@ -472,6 +489,9 @@ impl<T: Clone> OpLog<T> {
             spans: self.spans.clone(),
             frontier: self.frontier.clone(),
             step_ends: self.step_ends.clone(),
+            step_names: self.step_names.clone(),
+            naming: self.naming.clone(),
+            users: self.users.clone(),
             depth: self.depth.clone(),
             lineage,
         }
@@ -664,6 +684,9 @@ impl<T: Clone> OpLog<T> {
             spans: self.spans.clone(),
             frontier: self.frontier.clone(),
             step_ends: self.step_ends.clone(),
+            step_names: self.step_names.clone(),
+            naming: self.naming.clone(),
+            users: self.users.clone(),
             depth: self.depth.clone(),
             lineage,
         }
@@ -1026,6 +1049,50 @@ impl<T: Clone> OpLog<T> {
         }
     }
 
+    /// Says what `agent`'s open step is (#84): the step its events from
+    /// its last step end on make, which takes the action when it ends (at
+    /// the end of a group, say). A step that ends with no events in it
+    /// takes none. Saying it again before it ends replaces it; once it's
+    /// ended, it never changes.
+    pub fn name_step(&mut self, agent: AgentId, action: Action) {
+        self.naming[agent.index()] = Some(action);
+    }
+
+    /// Every writer's whole steps (#84), in this log's order of their last
+    /// events: who made each, its seqs, and its action if it has one. What
+    /// a history view lists ("Zach: Add highlight").
+    pub fn step_history(&self) -> Vec<(AgentId, Range<u64>, Option<&Action>)> {
+        let mut out: Vec<(Lv, AgentId, Range<u64>, Option<&Action>)> = Vec::new();
+        for a in 0..self.agents.len() {
+            let agent = AgentId(a as u32);
+            for seqs in self.steps(agent) {
+                let last = self.find(agent, seqs.end - 1).expect("a step ends at an event");
+                let action = self.step_name(agent, seqs.end - 1);
+                out.push((last, agent, seqs, action));
+            }
+        }
+        out.sort_by_key(|&(last, ..)| last);
+        out.into_iter().map(|(_, a, s, n)| (a, s, n)).collect()
+    }
+
+    /// The action of `agent`'s step that ends at seq `end`, if it has one.
+    pub fn step_name(&self, agent: AgentId, end: u64) -> Option<&Action> {
+        self.step_names[agent.index()].get(&end)
+    }
+
+    /// Says `agent` writes for `user` (#84), if nothing's said so yet:
+    /// whether this is what's held now. The first one held stays, here
+    /// and wherever this log's events go.
+    pub fn set_user(&mut self, agent: AgentId, user: &str) -> bool {
+        let held = self.users[agent.index()].get_or_insert_with(|| user.to_string());
+        held == user
+    }
+
+    /// The user `agent` writes for, if known (#84).
+    pub fn user(&self, agent: AgentId) -> Option<&str> {
+        self.users[agent.index()].as_deref()
+    }
+
     /// Whether `agent` is inside a group here.
     pub fn in_group(&self, agent: AgentId) -> bool {
         self.depth[agent.index()] > 0
@@ -1037,8 +1104,12 @@ impl<T: Clone> OpLog<T> {
         let Some(last) = self.next_seq[a].checked_sub(1) else {
             return;
         };
+        let name = self.naming[a].take();
         if self.step_ends[a].last().is_none_or(|&e| e < last) {
             self.step_ends[a].insert(last);
+            if let Some(name) = name {
+                self.step_names[a].insert(last, name);
+            }
         }
     }
 
@@ -1190,6 +1261,14 @@ impl<T: Clone> OpLog<T> {
             let agent = self.agent(&other.agents[a]);
             let have = self.next_seq[agent.index()];
             self.step_ends[agent.index()].extend(ends.iter().copied().filter(|&s| s < have));
+            for (&end, name) in other.step_names[a].range(..have) {
+                self.step_names[agent.index()].entry(end).or_insert_with(|| name.clone());
+            }
+            if let Some(user) = &other.users[a]
+                && have > 0
+            {
+                self.set_user(agent, user);
+            }
         }
         added
     }
@@ -1494,7 +1573,8 @@ impl<T> OpLog<T> {
         self.lineage.insert(lv, (source, 1));
     }
 
-    pub(crate) fn agent_by_name(&self, name: &str) -> Option<AgentId> {
+    /// The agent with this name, if this log has one.
+    pub fn agent_by_name(&self, name: &str) -> Option<AgentId> {
         self.by_name.get(name).copied()
     }
 

@@ -55,7 +55,7 @@ mod reconcile;
 
 pub use containers::{Also, Changes, Held, ItemId, ListId, MapId, TextId, Written};
 pub use isolates::{Direction, Isolate, IsolateId};
-pub use mamre_egg_walker::{ContainerKind, Value};
+pub use mamre_egg_walker::{Action, ContainerKind, Value, serde_json};
 pub use paragraphs::{Kind, Paragraph};
 use piece::Piece;
 
@@ -150,6 +150,17 @@ pub struct Section {
     pub level: u8,
     /// Whether its heading shows, and if not, how it's shown (#19).
     pub start: mamre_egg_walker::Start,
+}
+
+/// A step in the history (#84): one undo's worth of edits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// Who made it, by writer name.
+    pub writer: String,
+    /// The user the writer writes for, if known.
+    pub user: Option<String>,
+    /// What the app said it was, if it said.
+    pub action: Option<Action>,
 }
 
 /// What came of a message.
@@ -501,6 +512,23 @@ impl Text {
     pub fn open(writer: &str, bytes: &[u8]) -> Result<Text, OpenError> {
         Text::open_with_measure(writer, bytes)
     }
+
+    /// [`new`](Self::new), with the user `writer` writes for (#84): the
+    /// app's id for them, sent with the writer's edits, as
+    /// [`set_user`](Self::set_user).
+    pub fn new_for(writer: &str, user: &str) -> Self {
+        let mut t = Text::new(writer);
+        t.set_user(user);
+        t
+    }
+
+    /// [`open`](Self::open), with the user `writer` writes for (#84). If
+    /// the file already says `writer` writes for someone, that stays.
+    pub fn open_for(writer: &str, user: &str, bytes: &[u8]) -> Result<Text, OpenError> {
+        let mut t = Text::open(writer, bytes)?;
+        t.set_user(user);
+        Ok(t)
+    }
 }
 
 impl<M: Measure> Text<M> {
@@ -745,6 +773,71 @@ impl<M: Measure> Text<M> {
     /// Whether a group is open.
     pub fn in_group(&self) -> bool {
         self.log.in_group(self.me)
+    }
+
+    /// Starts a group, as [`begin_group`](Self::begin_group) does, whose
+    /// step is `action` (#84): what the app says it was, by a stable code
+    /// (`"highlight.add"`), and maybe display text and a little data. It's
+    /// saved and sent with the step, the same on every replica, and never
+    /// changes.
+    pub fn begin_group_named(&mut self, action: Action) {
+        self.begin_group();
+        self.name_step(action);
+    }
+
+    /// Says what the step the open group makes is (see
+    /// [`begin_group_named`](Self::begin_group_named)). Saying it again
+    /// before the group ends replaces it. A step with nothing in it takes
+    /// none.
+    ///
+    /// # Panics
+    ///
+    /// Outside a group.
+    pub fn name_step(&mut self, action: Action) {
+        assert!(self.in_group(), "a step is named inside its group");
+        self.log.name_step(self.me, action);
+    }
+
+    /// The action of the step [`undo`](Self::undo) would undo next, if it
+    /// has one: for an undo menu's "Undo Add highlight".
+    pub fn undo_action(&self) -> Option<Action> {
+        let seqs = self.books.next_undo(&self.log, self.me)?;
+        self.log.step_name(self.me, seqs.end - 1).cloned()
+    }
+
+    /// The action of the step [`redo`](Self::redo) would redo next, if it
+    /// has one.
+    pub fn redo_action(&self) -> Option<Action> {
+        let seqs = self.books.next_redo(&self.log, self.me)?;
+        self.log.step_name(self.me, seqs.end - 1).cloned()
+    }
+
+    /// Says this writer writes for `user` (#84): the app's id for them,
+    /// sent with this writer's edits. Said once: if it's already said
+    /// (here, or in a file opened), that stays. Whether `user` is what's
+    /// held now. A claim, until edits are signed (#9).
+    pub fn set_user(&mut self, user: &str) -> bool {
+        self.log.set_user(self.me, user)
+    }
+
+    /// The user `writer` writes for, if known here (#84).
+    pub fn user_of(&self, writer: &str) -> Option<&str> {
+        self.log.user(self.log.agent_by_name(writer)?)
+    }
+
+    /// Every whole step in the history, every writer's, in the order this
+    /// replica has them: who made it, who for, and its action if it has
+    /// one (#84). An undo or a redo is a step of its own, with no action.
+    pub fn history(&self) -> Vec<Step> {
+        self.log
+            .step_history()
+            .into_iter()
+            .map(|(agent, _, action)| Step {
+                writer: self.log.agent_name(agent).to_string(),
+                user: self.log.user(agent).map(str::to_string),
+                action: action.cloned(),
+            })
+            .collect()
     }
 
     /// Undoes this writer's latest step that isn't undone: the edits that
@@ -1295,7 +1388,11 @@ impl<M: Measure> Text<M> {
         let mut out = Received::default();
         match message {
             Message::Summary(theirs) => {
-                let missing = self.log.missing(&theirs);
+                let mut missing = self.log.missing(&theirs);
+                // And each writer's last step end, which nothing else
+                // would bring if its message was lost (#84).
+                missing.extend(self.log.repairs(&theirs));
+                missing.sort_by_key(|s| s.start);
                 if !missing.is_empty() {
                     let mut chunk = Vec::new();
                     self.log.encode_events(&missing, &mut chunk);

@@ -73,6 +73,21 @@ pub(crate) struct ChunkExt {
     /// the events that end its steps, in order.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) steps: BTreeMap<String, Vec<u64>>,
+    /// The actions of steps whose ends the chunk carries (#84): for each
+    /// agent, by name, each end's step's action.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) labels: BTreeMap<String, BTreeMap<u64, crate::Action>>,
+    /// Who each agent with events in the chunk writes for (#84), by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) agents: BTreeMap<String, AgentExt>,
+}
+
+/// What a chunk says about an agent (#84).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AgentExt {
+    /// The user it writes for: the app's id for them. A claim until
+    /// signing (#9).
+    pub(crate) user: String,
 }
 
 impl ChunkExt {

@@ -68,6 +68,7 @@
 //! would start from those and bring its own tree.
 
 mod accountant;
+mod action;
 mod anchors;
 mod comments;
 // Kept in the books' format until it's cleaned out (#20): always empty.
@@ -102,6 +103,9 @@ mod value;
 mod walk;
 
 pub use accountant::Accountant;
+pub use action::Action;
+/// The JSON an [`Action`]'s data is (#84).
+pub use serde_json;
 pub use anchors::Anchors;
 pub use comments::Comment;
 pub use follow::{Follow, Pin, Touch, Touched};
