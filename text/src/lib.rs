@@ -53,7 +53,7 @@ mod units;
 
 mod reconcile;
 
-pub use containers::{Also, Changes, Held, MapId, TextId, Written};
+pub use containers::{Also, Changes, Held, ItemId, ListId, MapId, TextId, Written};
 pub use isolates::{Direction, Isolate, IsolateId};
 pub use mamre_egg_walker::{ContainerKind, Value};
 pub use paragraphs::{Kind, Paragraph};
@@ -189,6 +189,10 @@ pub enum TextError {
     NoSuchMap(MapId),
     /// There's no text with that id in this document.
     NoSuchText(TextId),
+    /// There's no list with that id in this document.
+    NoSuchList(ListId),
+    /// `index` is past a list's `len` items.
+    IndexOutOfBounds { index: usize, len: usize },
     /// A map is set to a reference or a new container: a new text or map
     /// is [`Text::set_text`] or [`Text::set_map`].
     NotAPlainValue,
@@ -226,6 +230,10 @@ impl fmt::Display for TextError {
             }
             TextError::NoSuchMap(_) => write!(f, "no such map in this document"),
             TextError::NoSuchText(_) => write!(f, "no such text in this document"),
+            TextError::NoSuchList(_) => write!(f, "no such list in this document"),
+            TextError::IndexOutOfBounds { index, len } => {
+                write!(f, "index {index} is past the list's {len} items")
+            }
             TextError::NotAPlainValue => {
                 write!(f, "a reference or a new container, not a plain value")
             }

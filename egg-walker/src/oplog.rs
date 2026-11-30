@@ -41,6 +41,8 @@ pub(crate) enum Kind {
     /// A map's write (#70): a key set, or removed.
     Set,
     Remove,
+    /// A list's insert of a value (#82).
+    Values,
     /// Not the root text's (#69): an event in another container, or in the
     /// root map. The root text's walk passes over it, as over an aside.
     Elsewhere,
@@ -264,6 +266,9 @@ pub(crate) enum RunOp<T> {
     Set { key: String, value: Value },
     /// One write to a map: `key` removed.
     Remove { key: String },
+    /// Value `k` goes in at `pos + k` of a list (#82): typing forward, as
+    /// an insert's items do.
+    Values { pos: usize, values: Vec<Value> },
     /// `len` events that aren't a container's own, in its
     /// [`container_log`](OpLog::container_log): only their numbers matter.
     Foreign { len: usize },
@@ -273,6 +278,7 @@ impl<T> Run<T> {
     pub(crate) fn len(&self) -> usize {
         match &self.op {
             RunOp::Insert { items, .. } => items.len(),
+            RunOp::Values { values, .. } => values.len(),
             RunOp::Delete { len, .. } | RunOp::Undelete { len, .. } => *len,
             RunOp::Move { .. }
             | RunOp::Mark { .. }
@@ -402,7 +408,9 @@ impl<T: Clone> OpLog<T> {
             &RunOp::Mark { pos, level } => Op::Mark { pos, level },
             &RunOp::Undo { target } => Op::Undo { target },
             RunOp::Aside(a) => Op::Aside(a.clone()),
-            RunOp::Set { .. } | RunOp::Remove { .. } | RunOp::Foreign { .. } => Op::Elsewhere,
+            RunOp::Set { .. } | RunOp::Remove { .. } | RunOp::Values { .. } | RunOp::Foreign { .. } => {
+                Op::Elsewhere
+            }
         }
     }
 
@@ -544,6 +552,123 @@ impl<T: Clone> OpLog<T> {
         self.add_write(map, agent, parents, op)
     }
 
+    /// Puts `values` in at `pos` of list `list` (#82), in a document at
+    /// `parents`, as `agent`: one event per value, each after the last.
+    /// Returns the version after.
+    pub fn add_list_insert(
+        &mut self,
+        list: Lv,
+        agent: AgentId,
+        parents: &[Lv],
+        pos: usize,
+        values: Vec<Value>,
+    ) -> Vec<Lv> {
+        assert_eq!(self.container_kind(list), Some(ContainerKind::List), "{list} isn't a list");
+        let lv = self.len();
+        for v in &values {
+            match v {
+                Value::New(_) => panic!("a list holds values, not new containers"),
+                Value::Ref(r) => assert!(*r < lv, "a value names an earlier event"),
+                _ => {}
+            }
+        }
+        if values.is_empty() {
+            return normalize(parents.to_vec());
+        }
+        let seq = self.next_seq[agent.index()];
+        let n = values.len();
+        self.push_run(Some(list), agent, seq, normalize(parents.to_vec()), RunOp::Values { pos, values });
+        vec![lv + n - 1]
+    }
+
+    /// Removes the items in `range` of list `list` (#82): one event per
+    /// item.
+    pub fn add_list_delete(&mut self, list: Lv, agent: AgentId, parents: &[Lv], range: Range<usize>) -> Vec<Lv> {
+        assert_eq!(self.container_kind(list), Some(ContainerKind::List), "{list} isn't a list");
+        self.delete_from(Some(list), agent, parents, range)
+    }
+
+    /// Pastes into list `list` at `pos` copies of its inserts `sources`
+    /// (#82): new inserts of the same values, each remembering its source,
+    /// as a text's paste does. A move is a delete and a paste of what it
+    /// deleted, in one step.
+    pub fn add_list_paste(&mut self, list: Lv, agent: AgentId, parents: &[Lv], pos: usize, sources: &[Lv]) -> Vec<Lv> {
+        let values: Vec<Value> = sources
+            .iter()
+            .map(|&s| {
+                assert!(s < self.len() && self.target(s) == Some(list), "a paste's source {s} isn't in list {list}");
+                self.list_value(s).expect("a list's insert").clone()
+            })
+            .collect();
+        let first = self.len();
+        let version = self.add_list_insert(list, agent, parents, pos, values);
+        for (k, &s) in sources.iter().enumerate() {
+            self.note_source(first + k, s);
+        }
+        version
+    }
+
+    /// The value list insert `lv` put in, if it's one.
+    pub fn list_value(&self, lv: Lv) -> Option<&Value> {
+        let run = self.run_of(lv);
+        match &run.op {
+            RunOp::Values { values, .. } => Some(&values[lv - run.start]),
+            _ => None,
+        }
+    }
+
+    /// List `list`'s own log (#82), as [`container_log`](Self::container_log)
+    /// gives a text's: its inserts are inserts of values, and every other
+    /// event is [`Op::Elsewhere`], with the same numbers, parents, agents
+    /// and Lamport times.
+    pub fn list_log(&self, list: Lv) -> OpLog<Value> {
+        assert_eq!(self.container_kind(list), Some(ContainerKind::List), "{list} isn't a list");
+        let runs = self
+            .runs
+            .iter()
+            .map(|run| {
+                let own = |op: RunOp<Value>| (None, op);
+                let (target, op) = match &run.op {
+                    _ if run.target != Some(list) => (Some(list), RunOp::Foreign { len: run.len() }),
+                    RunOp::Values { pos, values } => own(RunOp::Insert {
+                        pos: *pos,
+                        items: values.clone(),
+                    }),
+                    &RunOp::Delete { pos, len } => own(RunOp::Delete { pos, len }),
+                    &RunOp::Undelete { target, len } => own(RunOp::Undelete { target, len }),
+                    &RunOp::Undo { target } => own(RunOp::Undo { target }),
+                    _ => unreachable!("a list holds value inserts, deletes and undeletes"),
+                };
+                Run {
+                    agent: run.agent,
+                    seq: run.seq,
+                    start: run.start,
+                    parents: run.parents.clone(),
+                    op,
+                    lamport: run.lamport,
+                    target,
+                }
+            })
+            .collect();
+        let lineage = self
+            .lineage
+            .iter()
+            .filter(|&(&first, _)| self.target(first) == Some(list))
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        OpLog {
+            agents: self.agents.clone(),
+            by_name: self.by_name.clone(),
+            next_seq: self.next_seq.clone(),
+            runs,
+            spans: self.spans.clone(),
+            frontier: self.frontier.clone(),
+            step_ends: self.step_ends.clone(),
+            depth: self.depth.clone(),
+            lineage,
+        }
+    }
+
     fn add_write(&mut self, map: Option<Lv>, agent: AgentId, parents: &[Lv], op: RunOp<T>) -> Vec<Lv> {
         let lv = self.len();
         if let Some(m) = map {
@@ -608,7 +733,7 @@ impl<T: Clone> OpLog<T> {
         self.delete_from(None, agent, parents, range)
     }
 
-    fn delete_from(&mut self, target: Option<Lv>, agent: AgentId, parents: &[Lv], range: Range<usize>) -> Vec<Lv> {
+    pub(crate) fn delete_from(&mut self, target: Option<Lv>, agent: AgentId, parents: &[Lv], range: Range<usize>) -> Vec<Lv> {
         let mut version = normalize(parents.to_vec());
         for _ in range.clone() {
             let seq = self.next_seq[agent.0 as usize];
@@ -1017,10 +1142,23 @@ impl<T: Clone> OpLog<T> {
                     }),
                 }),
                 RunOp::Remove { key } => Some(RunOp::Remove { key: key.clone() }),
+                RunOp::Values { pos, values } => {
+                    let value = values[lv - run.start].clone().map(|r| {
+                        self.local(other, r).expect("what a value names arrives before it")
+                    });
+                    Some(RunOp::Values {
+                        pos: pos + (lv - run.start),
+                        values: vec![value],
+                    })
+                }
                 _ => None,
             };
             if let Some(op) = write {
-                self.push_run(target, agent, seq, normalize(parents), op);
+                let new = self.push_run(target, agent, seq, normalize(parents), op);
+                if let Some(s) = other.source(lv) {
+                    let s = self.local(other, s).expect("a paste's source arrives before it");
+                    self.note_source(new, s);
+                }
                 added += 1;
                 continue;
             }
@@ -1087,14 +1225,18 @@ impl<T: Clone> OpLog<T> {
             _ => target,
         };
         if let Some(c) = target {
-            assert!(
-                self.container_kind(c) == Some(ContainerKind::Text),
-                "event edits {c}, which isn't a text container"
-            );
-            assert!(
-                matches!(op, Op::Insert { .. } | Op::Delete { .. } | Op::Undelete { .. }),
-                "only inserts, deletes and undeletes edit a text container so far"
-            );
+            match self.container_kind(c) {
+                Some(ContainerKind::Text) => assert!(
+                    matches!(op, Op::Insert { .. } | Op::Delete { .. } | Op::Undelete { .. }),
+                    "only inserts, deletes and undeletes edit a text container so far"
+                ),
+                // A list's inserts are values (`add_list_insert`).
+                Some(ContainerKind::List) => assert!(
+                    matches!(op, Op::Delete { .. } | Op::Undelete { .. }),
+                    "a list's own events are value inserts, deletes and undeletes"
+                ),
+                _ => panic!("event edits {c}, which isn't a text or a list"),
+            }
         }
         let lv = self.len();
         assert!(
@@ -1242,6 +1384,7 @@ impl<T> OpLog<T> {
         let lv = self.len();
         let len = match &op {
             RunOp::Insert { items, .. } => items.len(),
+            RunOp::Values { values, .. } => values.len(),
             RunOp::Delete { len, .. } | RunOp::Foreign { len } => *len,
             RunOp::Move { .. } | RunOp::Mark { .. } | RunOp::Set { .. } | RunOp::Remove { .. } => 1,
             RunOp::Undelete { .. } | RunOp::Undo { .. } => {
@@ -1266,6 +1409,7 @@ impl<T> OpLog<T> {
                         *pos == p + items.len()
                     }
                     (RunOp::Delete { pos: p, .. }, RunOp::Delete { pos, .. }) => pos == p,
+                    (RunOp::Values { pos: p, values }, RunOp::Values { pos, .. }) => *pos == p + values.len(),
                     _ => false,
                 }
         });
@@ -1276,6 +1420,7 @@ impl<T> OpLog<T> {
                     items.extend(more)
                 }
                 (RunOp::Delete { len: l, .. }, RunOp::Delete { .. }) => *l += len,
+                (RunOp::Values { values, .. }, RunOp::Values { values: more, .. }) => values.extend(more),
                 _ => unreachable!("checked above"),
             }
             let span = self.spans[agent.index()]
@@ -1336,7 +1481,7 @@ impl<T> OpLog<T> {
     /// extending the last piece of lineage if it can: a piece's sources
     /// are all before its first event, and in one run.
     pub(crate) fn note_source(&mut self, lv: Lv, source: Lv) {
-        debug_assert!(source < lv && matches!(self.run_of(source).op, RunOp::Insert { .. }));
+        debug_assert!(source < lv && matches!(self.run_of(source).op, RunOp::Insert { .. } | RunOp::Values { .. }));
         if let Some((&first, &(from, len))) = self.lineage.iter().next_back()
             && first + len == lv
             && from + len == source
@@ -1477,6 +1622,7 @@ impl<T> OpLog<T> {
             RunOp::Aside(_) => Kind::Aside,
             RunOp::Set { .. } => Kind::Set,
             RunOp::Remove { .. } => Kind::Remove,
+            RunOp::Values { .. } => Kind::Values,
             RunOp::Foreign { .. } => Kind::Elsewhere,
         }
     }

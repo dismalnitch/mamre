@@ -1096,7 +1096,7 @@ impl<'a, T: Clone> Walk<'a, T> {
                 true
             }
             // Not this text's: nothing to do for the rest either.
-            Kind::Elsewhere | Kind::Set | Kind::Remove => true,
+            Kind::Elsewhere | Kind::Set | Kind::Remove | Kind::Values => true,
             // One at a time.
             Kind::Undelete | Kind::Move | Kind::Mark | Kind::Undo | Kind::Aside => false,
         };

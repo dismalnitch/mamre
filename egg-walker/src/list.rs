@@ -1,0 +1,199 @@
+//! Lists (#82): values in order, edited as a text is, in the one log with
+//! everything else (#69).
+//!
+//! A list's events are a text's: inserts (of values), deletes, undeletes,
+//! and copies, so a move is a delete and a copy of what it deleted, in one
+//! step (#68). What's new is how a list shows them, as decided on #82: a
+//! moved item shows **once**. Its places are its original and every copy
+//! moves made of it: every insert sharing one came-from root. The one
+//! shown is the live place that came alive latest, by its insert or by
+//! the latest undelete that brought it back (Lamport time, then the order
+//! concurrent inserts use). Two people moving one item at once: the later
+//! move wins, everywhere. An undo of a move brings the original back as
+//! itself, and that's the latest, so the undo wins, even over a move made
+//! since. The others are still in the sequence, hidden.
+
+use std::collections::HashMap;
+
+use crate::accountant::Accountant;
+use crate::oplog::{Lv, OpLog, RunOp};
+use crate::value::Value;
+
+/// One live place in a list's sequence (#82): a value's insert that's
+/// there now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// Where it is in the sequence, counting hidden places too: what
+    /// [`OpLog::add_list_insert`] and [`OpLog::add_list_delete`] take.
+    pub pos: usize,
+    /// The insert that's here.
+    pub place: Lv,
+    /// The item it's a place of: the root of its copies, the same through
+    /// every move.
+    pub item: Lv,
+    /// Whether the list shows it: the item's latest place to come alive.
+    pub shown: bool,
+    pub value: Value,
+}
+
+impl<T: Clone> OpLog<T> {
+    /// The item `place` is a place of: the insert its chain of copies
+    /// started from.
+    pub fn list_item(&self, mut place: Lv) -> Lv {
+        while let Some(s) = self.source(place) {
+            place = s;
+        }
+        place
+    }
+
+    /// Every live place of list `list` at `version`, in order (#82), each
+    /// saying whether it shows.
+    pub fn list_places(&self, list: Lv, version: &[Lv]) -> Vec<Place> {
+        let own = self.list_log(list);
+        let mut books = Accountant::new();
+        books.merge(&own, version);
+        let ids = books.identities();
+        let seen = self.closure(version);
+        // When each place came alive: its insert, or the latest undelete
+        // that brought it back.
+        let key = |lv: Lv| (self.lamport(lv), self.order_key(lv));
+        let mut alive: HashMap<Lv, Lv> = HashMap::new();
+        for run in own.runs.iter().filter(|r| r.target.is_none()) {
+            if let RunOp::Undelete { target, len } = run.op {
+                for k in 0..len {
+                    let u = run.start + k;
+                    if !seen[u] {
+                        continue;
+                    }
+                    let place = books.deleted_by(&own, target + k);
+                    let e = alive.entry(place).or_insert(u);
+                    if key(u) > key(*e) {
+                        *e = u;
+                    }
+                }
+            }
+        }
+        let mut places: Vec<Place> = (0..ids.len())
+            .map(|pos| {
+                let place = ids.item(pos);
+                Place {
+                    pos,
+                    place,
+                    item: self.list_item(place),
+                    shown: false,
+                    value: self.list_value(place).expect("a list's insert").clone(),
+                }
+            })
+            .collect();
+        let came = |p: &Place| {
+            let lv = alive
+                .get(&p.place)
+                .copied()
+                .filter(|&u| key(u) > key(p.place))
+                .unwrap_or(p.place);
+            key(lv)
+        };
+        let mut best: HashMap<Lv, usize> = HashMap::new();
+        for (i, p) in places.iter().enumerate() {
+            match best.get(&p.item) {
+                Some(&j) if came(&places[j]) >= came(p) => {}
+                _ => {
+                    best.insert(p.item, i);
+                }
+            }
+        }
+        for i in best.into_values() {
+            places[i].shown = true;
+        }
+        places
+    }
+
+    /// Where an insert at index `index` of the items shown at `version`
+    /// goes in the sequence: before the item there, or at the end.
+    fn list_pos(&self, list: Lv, version: &[Lv], index: usize) -> usize {
+        let places = self.list_places(list, version);
+        let shown: Vec<&Place> = places.iter().filter(|p| p.shown).collect();
+        assert!(
+            index <= shown.len(),
+            "index {index} is past the list's {} items",
+            shown.len()
+        );
+        shown.get(index).map_or(places.len(), |p| p.pos)
+    }
+
+    /// Puts `values` in list `list` at index `index` of the items it shows
+    /// at `parents`, as `agent`. Returns the version after.
+    pub fn list_insert(
+        &mut self,
+        list: Lv,
+        agent: crate::AgentId,
+        parents: &[Lv],
+        index: usize,
+        values: Vec<Value>,
+    ) -> Vec<Lv> {
+        let pos = self.list_pos(list, parents, index);
+        self.add_list_insert(list, agent, parents, pos, values)
+    }
+
+    /// Takes item `index` (of those shown at `parents`) out of list
+    /// `list`: every live place of it, so no other shows instead. Returns
+    /// the version after.
+    pub fn list_remove(
+        &mut self,
+        list: Lv,
+        agent: crate::AgentId,
+        parents: &[Lv],
+        index: usize,
+    ) -> Vec<Lv> {
+        let places = self.list_places(list, parents);
+        let item = places
+            .iter()
+            .filter(|p| p.shown)
+            .nth(index)
+            .expect("an item at the index")
+            .item;
+        let mut v = parents.to_vec();
+        // The last first, so the others stay where they are.
+        for p in places.iter().rev().filter(|p| p.item == item) {
+            v = self.add_list_delete(list, agent, &v, p.pos..p.pos + 1);
+        }
+        v
+    }
+
+    /// Moves item `from` of list `list` (of those shown at `parents`) to
+    /// index `to` of the list without it, as `agent`, in one step (#82): a
+    /// delete of its every live place, and a copy of the one shown.
+    /// Returns the version after.
+    pub fn list_move(
+        &mut self,
+        list: Lv,
+        agent: crate::AgentId,
+        parents: &[Lv],
+        from: usize,
+        to: usize,
+    ) -> Vec<Lv> {
+        let places = self.list_places(list, parents);
+        let shown = places
+            .iter()
+            .filter(|p| p.shown)
+            .nth(from)
+            .expect("an item at the index")
+            .place;
+        self.begin_group(agent);
+        let v = self.list_remove(list, agent, parents, from);
+        let pos = self.list_pos(list, &v, to);
+        let v = self.add_list_paste(list, agent, &v, pos, &[shown]);
+        self.end_group(agent);
+        v
+    }
+
+    /// List `list`'s items at `version`, in order, each once (#82): its
+    /// item (the same through every move) and its value.
+    pub fn list(&self, list: Lv, version: &[Lv]) -> Vec<(Lv, Value)> {
+        self.list_places(list, version)
+            .into_iter()
+            .filter(|p| p.shown)
+            .map(|p| (p.item, p.value))
+            .collect()
+    }
+}
