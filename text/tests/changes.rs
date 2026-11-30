@@ -507,7 +507,7 @@ proptest! {
     fn what_each_call_returns_is_the_document(acts in prop::collection::vec(act(), 1..80)) {
         let mut rs: Vec<Replica> = ["a", "b", "c"]
             .iter()
-            .map(|w| Replica { t: Text::new(w), text: String::new(), texts: HashMap::new(), maps: HashMap::new(), lists: HashMap::new() })
+            .map(|w| Replica { t: Text::new_for(w, &format!("user {w}")), text: String::new(), texts: HashMap::new(), maps: HashMap::new(), lists: HashMap::new() })
             .collect();
         // Messages in flight: to whom, from whom, what.
         let mut wire: Vec<(usize, usize, Vec<u8>)> = Vec::new();
@@ -600,9 +600,10 @@ proptest! {
                         r.take(&c);
                         made(&mut wire, w, &c);
                     } else {
-                        // Named (#84): every replica ends with the same names.
+                        // Named (#84): every replica ends with the same
+                        // actions.
                         let n = r.t.history().len();
-                        r.t.begin_group_named(&format!("step {n}"));
+                        r.t.begin_group_named(mamre_text::Action::new(&format!("step {n}")));
                     }
                 }
                 Act::Undo(w) | Act::Redo(w) => {
@@ -677,7 +678,7 @@ proptest! {
         prop_assert_eq!(render(&rs[0].t), render(&rs[1].t));
         prop_assert_eq!(render(&rs[0].t), render(&rs[2].t));
         let steps = |t: &Text| {
-            let mut s: Vec<_> = t.history().into_iter().map(|s| (s.writer, s.name)).collect();
+            let mut s: Vec<_> = t.history().into_iter().map(|s| (s.writer, s.user, s.action.map(|a| a.code))).collect();
             s.sort();
             s
         };

@@ -64,10 +64,14 @@
 //!             agent's events in the chunk, and the one just before them
 //!             (a step left open by the last save, closed since). An
 //!             agent's events after its last end are an open step.
-//!             "labels" (#84): for each agent, by name, the names of the
-//!             steps whose ends "steps" carries, by end seq: plain text,
-//!             set when the step was made; a name already held never
-//!             changes. Older readers ignore it.
+//!             "labels" (#84): for each agent, by name, the actions of
+//!             the steps whose ends "steps" carries, by end seq, each
+//!             {"code", "text"?, "data"?}: a stable id the app picks
+//!             (mamre never reads it), display text, and a small JSON
+//!             object. Set when the step was made; one already held never
+//!             changes. "agents" (#84): for each agent with events in the
+//!             chunk, by name, {"user"}: the app's id for who it writes
+//!             for; the first held stays. Older readers ignore both.
 //! target    = varint, never 0: an index into the chunk's container table,
 //!             plus one (#69). With no target, a run edits the document's
 //!             root that suits its op: the root text (ops 0–6), or the root
@@ -336,19 +340,28 @@ impl<T: Clone + Codec> OpLog<T> {
             }
         }
         let steps = self.chunk_steps(&pieces, &agents);
-        // Each carried end's name (#84), beside it.
+        // Each carried end's action (#84), beside it.
         let names = steps
             .iter()
             .filter_map(|(agent, ends)| {
                 let id = self.agent_by_name(agent).expect("a named agent");
-                let named: BTreeMap<u64, String> = ends
+                let named: BTreeMap<u64, crate::Action> = ends
                     .iter()
-                    .filter_map(|&e| Some((e, self.step_name(id, e)?.to_string())))
+                    .filter_map(|&e| Some((e, self.step_name(id, e)?.clone())))
                     .collect();
                 (!named.is_empty()).then(|| (agent.clone(), named))
             })
             .collect();
-        let side = ChunkExt { steps, labels: names };
+        // Who each agent with events here writes for (#84), if known.
+        let users = pieces
+            .iter()
+            .map(|(r, _)| self.runs[*r].agent)
+            .filter_map(|a| {
+                let user = self.user(a)?;
+                Some((self.agent_name(a).to_string(), ext::AgentExt { user: user.to_string() }))
+            })
+            .collect();
+        let side = ChunkExt { steps, labels: names, agents: users };
         if !side.is_empty() {
             ext::put_json(out, &side);
         }
@@ -519,7 +532,7 @@ impl<T: Clone + Codec> OpLog<T> {
         let (names, runs, table, side) = parse_chunk::<T>(input)?;
         let steps = get_steps(&side, &names)?;
         // A name (#84) is for a step end the chunk carries.
-        let mut labels: Vec<(usize, u64, String)> = Vec::new();
+        let mut labels: Vec<(usize, u64, crate::Action)> = Vec::new();
         for (agent, named) in &side.labels {
             let a = names
                 .iter()
@@ -531,6 +544,12 @@ impl<T: Clone + Codec> OpLog<T> {
                     return Err(DecodeError::Invalid("a step's name for an end the chunk doesn't carry"));
                 }
                 labels.push((a, end, name.clone()));
+            }
+        }
+        // Who an agent writes for (#84), for an agent the chunk names.
+        for agent in side.agents.keys() {
+            if !names.contains(agent) {
+                return Err(DecodeError::Invalid("a user for an agent the chunk doesn't name"));
             }
         }
         let mut planner = Planner::new(self, &names, table);
@@ -556,6 +575,10 @@ impl<T: Clone + Codec> OpLog<T> {
             let id = self.agent(&names[agent]);
             // Set when the step was made, never changed: the first wins.
             self.step_names[id.index()].entry(end).or_insert(name);
+        }
+        for (agent, about) in &side.agents {
+            let id = self.agent(agent);
+            self.set_user(id, &about.user);
         }
         Ok(added)
     }
