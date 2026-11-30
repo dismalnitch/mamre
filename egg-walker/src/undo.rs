@@ -376,6 +376,12 @@ impl Accountant {
         for (link, s, e) in repinned {
             v = log.add_repin(agent, &v, link, s, e);
         }
+        // Each container's reversed in the order the step last touched
+        // them, so what the step did last is put back last: the place a
+        // remove of a tree's node took last (#71) comes alive last, and
+        // shows again.
+        let mut texts: Vec<(Lv, Vec<Lv>)> = texts.into_iter().collect();
+        texts.sort_by_key(|(_, evs)| *evs.last().expect("a container the step touched"));
         for (c, evs) in texts {
             v = match log.container_kind(c) {
                 Some(ContainerKind::List) => {

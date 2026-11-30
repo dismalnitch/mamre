@@ -498,16 +498,28 @@ impl<T: Clone> OpLog<T> {
     }
 
     /// The kind of container event `lv` made (#69), if it made one: a map
-    /// write of a new container. `None` for an event this log doesn't
-    /// have.
+    /// write of a new container, or a list's insert of a new map (a tree's
+    /// node, #71; not a copy of one, which is a place of the same node).
+    /// `None` for an event this log doesn't have.
     pub fn container_kind(&self, lv: Lv) -> Option<ContainerKind> {
         if lv >= self.len() {
             return None;
         }
-        match &self.run_of(lv).op {
+        let run = self.run_of(lv);
+        match &run.op {
             RunOp::Set { value: Value::New(kind), .. } => Some(*kind),
+            RunOp::Values { values, .. } if self.source(lv).is_none() => match values[lv - run.start] {
+                Value::New(kind) => Some(kind),
+                _ => None,
+            },
             _ => None,
         }
+    }
+
+    /// Whether `lv` made a tree's node (#71): a map, made by a list's
+    /// insert.
+    pub fn is_node(&self, lv: Lv) -> bool {
+        self.container_kind(lv) == Some(ContainerKind::Map) && matches!(self.run_of(lv).op, RunOp::Values { .. })
     }
 
     /// Puts `items` in at `pos`, in a document at `parents`, as `agent`:
@@ -573,8 +585,9 @@ impl<T: Clone> OpLog<T> {
     }
 
     /// Puts `values` in at `pos` of list `list` (#82), in a document at
-    /// `parents`, as `agent`: one event per value, each after the last.
-    /// Returns the version after.
+    /// `parents`, as `agent`: one event per value, each after the last. A
+    /// [`Value::New`] map makes a tree's node (#71), whose id is its
+    /// event. Returns the version after.
     pub fn add_list_insert(
         &mut self,
         list: Lv,
@@ -587,7 +600,8 @@ impl<T: Clone> OpLog<T> {
         let lv = self.len();
         for v in &values {
             match v {
-                Value::New(_) => panic!("a list holds values, not new containers"),
+                Value::New(ContainerKind::Map) => {}
+                Value::New(_) => panic!("a list makes maps (#71), not other containers"),
                 Value::Ref(r) => assert!(*r < lv, "a value names an earlier event"),
                 _ => {}
             }

@@ -27,7 +27,7 @@ fn ints(t: &Text, l: ListId) -> Vec<i64> {
         .unwrap()
         .into_iter()
         .map(|(_, v)| match v {
-            Value::Int(n) => n,
+            Held::Value(Value::Int(n)) => n,
             other => panic!("{other:?}"),
         })
         .collect()
@@ -135,12 +135,13 @@ fn ink_strokes_as_bytes_survive_a_file() {
     let mut file = Vec::new();
     a.save(&mut file);
     let b = Text::open("b", &file).unwrap();
-    let back: Vec<Value> = b
+    let back: Vec<Held> = b
         .list(list_of(&b, "ink"))
         .unwrap()
         .into_iter()
         .map(|(_, v)| v)
         .collect();
+    let strokes: Vec<Held> = strokes.into_iter().map(Held::Value).collect();
     assert_eq!(back, strokes);
 }
 

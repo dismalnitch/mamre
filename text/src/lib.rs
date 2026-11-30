@@ -84,6 +84,12 @@ pub struct Text<M: Measure = Plain> {
     texts: HashMap<Lv, containers::Inner>,
     /// Where the history was when the editor's outermost group began.
     group_from: Lv,
+    /// Where the tree puts each node (#71), as last reported: a list a
+    /// node leaves or joins changed, though nothing was written in it.
+    placed: HashMap<Lv, mamre_egg_walker::Placed>,
+    /// Whether the document has made a node yet: until it has, there's no
+    /// tree to work out.
+    trees: bool,
 }
 
 /// What an edit did to the text, in byte offsets, in order: each as the
@@ -207,6 +213,11 @@ pub enum TextError {
     /// A map is set to a reference or a new container: a new text or map
     /// is [`Text::set_text`] or [`Text::set_map`].
     NotAPlainValue,
+    /// That map isn't a tree's node in this document (#71), or isn't in
+    /// the tree now.
+    NotANode(MapId),
+    /// The move would put a node under itself (#71).
+    UnderItself,
 }
 
 /// Why a message couldn't be read: damaged, or not one of ours. Nothing
@@ -248,6 +259,8 @@ impl fmt::Display for TextError {
             TextError::NotAPlainValue => {
                 write!(f, "a reference or a new container, not a plain value")
             }
+            TextError::NotANode(_) => write!(f, "no such node in this document's tree"),
+            TextError::UnderItself => write!(f, "a node can't go under itself"),
         }
     }
 }
@@ -547,6 +560,8 @@ impl<M: Measure> Text<M> {
             markers: isolates::Markers::default(),
             texts: HashMap::new(),
             group_from: 0,
+            placed: HashMap::new(),
+            trees: false,
         }
     }
 
@@ -1447,6 +1462,8 @@ impl<M: Measure> Text<M> {
             markers: isolates::Markers::default(),
             texts: HashMap::new(),
             group_from: 0,
+            placed: HashMap::new(),
+            trees: false,
         };
         if let Some(snapshot) = loaded.snapshot {
             let mut doc = String::new();

@@ -11,7 +11,9 @@
 //!         7 blob (#72):    a 32-byte hash
 //!         8 reference:     a ref: an item, a container, a tree node
 //!         9 new container: its kind (0 text, 1 map, 2 list; 3 tree
-//!                          reserved): the event holding it creates it
+//!                          reserved, unused since #71 built trees of
+//!                          maps in lists): the event holding it creates
+//!                          it. In a list, only a map: a tree's node
 //! ```
 //!
 //! Tags a reader doesn't know are refused, as new op kinds are.
