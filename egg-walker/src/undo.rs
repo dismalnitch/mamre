@@ -27,7 +27,7 @@ use std::ops::Range;
 
 use crate::accountant::Accountant;
 use crate::oplog::{AgentId, Aside, CommentState, Kind, Lv, Op, OpLog};
-use crate::value::Value;
+use crate::value::{ContainerKind, Value};
 use crate::walk::Change;
 
 /// A local writer's undo and redo stacks, by its steps' first seqs.
@@ -348,8 +348,17 @@ impl Accountant {
         for (link, s, e) in repinned {
             v = log.add_repin(agent, &v, link, s, e);
         }
-        for (text, evs) in texts {
-            v = self.reverse_text(log, agent, &now, v, text, &evs);
+        for (c, evs) in texts {
+            v = match log.container_kind(c) {
+                Some(ContainerKind::List) => {
+                    let own = log.list_log(c);
+                    self.reverse_text(log, &own, agent, &now, v, c, &evs)
+                }
+                _ => {
+                    let own = log.container_log(c);
+                    self.reverse_text(log, &own, agent, &now, v, c, &evs)
+                }
+            };
         }
         if !writes.is_empty() {
             let before = log.event(events[0]).parents;
@@ -364,18 +373,19 @@ impl Accountant {
     /// deletes undone, its undeletes deleted again. Over the container's own
     /// books at `now`, the version before the undo. Returns the version
     /// after, from `v`.
-    fn reverse_text<T: Clone>(
+    #[allow(clippy::too_many_arguments)]
+    fn reverse_text<T: Clone, U: Clone>(
         &self,
         log: &mut OpLog<T>,
+        own: &OpLog<U>,
         agent: AgentId,
         now: &[Lv],
         mut v: Vec<Lv>,
         text: Lv,
         evs: &[Lv],
     ) -> Vec<Lv> {
-        let own = log.container_log(text);
         let mut books = Accountant::new();
-        books.merge(&own, now);
+        books.merge(own, now);
         let mut to_delete: BTreeSet<Lv> = BTreeSet::new();
         let mut to_undo: Vec<Lv> = Vec::new();
         for &e in evs {
@@ -385,7 +395,7 @@ impl Accountant {
                 }
                 Op::Delete { .. } => to_undo.push(e),
                 Op::Undelete { target } => {
-                    to_delete.insert(books.deleted_by(&own, target));
+                    to_delete.insert(books.deleted_by(own, target));
                 }
                 _ => unreachable!("a text container holds only inserts, deletes and undeletes"),
             }
@@ -404,7 +414,7 @@ impl Accountant {
                 first -= 1;
             }
             at.pop();
-            v = log.add_delete_in(text, agent, &v, first..last + 1);
+            v = log.delete_from(Some(text), agent, &v, first..last + 1);
         }
         if !to_undo.is_empty() {
             v = log.add_undo(agent, &v, to_undo);
@@ -413,7 +423,7 @@ impl Accountant {
     }
 
     /// The item delete `d` removed.
-    fn deleted_by<T: Clone>(&self, log: &OpLog<T>, d: Lv) -> Lv {
+    pub(crate) fn deleted_by<T: Clone>(&self, log: &OpLog<T>, d: Lv) -> Lv {
         if let Some(item) = self.identities().removed(d) {
             return item;
         }

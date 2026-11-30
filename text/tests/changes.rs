@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use mamre_text::{Changes, ContainerKind, Edit, Held, MapId, Text, TextError, TextId, Value};
+use mamre_text::{
+    Changes, ContainerKind, Edit, Held, ItemId, ListId, MapId, Text, TextError, TextId, Value,
+};
 use proptest::prelude::*;
 
 /// Hands `made`'s message to `to`: what changed there.
@@ -58,6 +60,10 @@ fn render(t: &Text) -> String {
                     out.push_str(&format!("{:?}", t.text_of(id).unwrap().to_string()))
                 }
                 Held::Map(m) => map(t, m, out),
+                Held::List(l) => {
+                    let values: Vec<Value> = t.list(l).unwrap().into_iter().map(|(_, v)| v).collect();
+                    out.push_str(&format!("{values:?}"));
+                }
             }
             out.push(',');
         }
@@ -378,6 +384,7 @@ enum Act {
     DeleteIn(usize, usize, usize, usize),
     Set(usize, usize, u8, u8),
     Remove(usize, usize, u8),
+    List(usize, usize, u8, usize, usize),
     Group(usize),
     Undo(usize),
     Redo(usize),
@@ -397,6 +404,8 @@ fn act() -> impl Strategy<Value = Act> {
             .prop_map(|(w, k, x, y)| Act::DeleteIn(w, k, x, y)),
         3 => (w.clone(), any::<usize>(), 0..3u8, any::<u8>()).prop_map(|(w, m, k, v)| Act::Set(w, m, k, v)),
         1 => (w.clone(), any::<usize>(), 0..3u8).prop_map(|(w, m, k)| Act::Remove(w, m, k)),
+        3 => (w.clone(), any::<usize>(), 0..3u8, any::<usize>(), any::<usize>())
+            .prop_map(|(w, k, op, a, b)| Act::List(w, k, op, a, b)),
         1 => w.clone().prop_map(Act::Group),
         1 => w.clone().prop_map(Act::Undo),
         1 => w.clone().prop_map(Act::Redo),
@@ -413,6 +422,7 @@ struct Replica {
     text: String,
     texts: HashMap<TextId, String>,
     maps: HashMap<MapId, BTreeMap<String, Held>>,
+    lists: HashMap<ListId, Vec<(ItemId, Value)>>,
 }
 
 impl Replica {
@@ -430,6 +440,9 @@ impl Replica {
         for (id, edits) in &c.texts {
             edit(self.texts.entry(*id).or_default(), edits);
         }
+        for l in &c.lists {
+            self.lists.insert(*l, self.t.list(*l).unwrap());
+        }
         for (m, keys) in &c.maps {
             let copy = self.maps.entry(*m).or_default();
             for k in keys {
@@ -441,26 +454,31 @@ impl Replica {
         }
     }
 
-    /// Every text and map the document reaches, from the root map.
-    fn reached(&self) -> (Vec<TextId>, Vec<MapId>) {
-        let (mut texts, mut maps) = (Vec::new(), vec![MapId::ROOT]);
+    /// Every text, map and list the document reaches, from the root map.
+    fn reached(&self) -> (Vec<TextId>, Vec<MapId>, Vec<ListId>) {
+        let (mut texts, mut maps, mut lists) = (Vec::new(), vec![MapId::ROOT], Vec::new());
         let mut i = 0;
         while i < maps.len() {
             for (_, h) in self.t.entries(maps[i]) {
                 match h {
                     Held::Text(id) => texts.push(id),
                     Held::Map(m) if !maps.contains(&m) => maps.push(m),
+                    Held::List(l) => lists.push(l),
                     _ => {}
                 }
             }
             i += 1;
         }
-        (texts, maps)
+        (texts, maps, lists)
     }
 
     fn check(&self) -> Result<(), TestCaseError> {
         prop_assert_eq!(&self.text, &self.t.to_string());
-        let (texts, maps) = self.reached();
+        let (texts, maps, lists) = self.reached();
+        for l in lists.iter().chain(self.lists.keys()) {
+            let copy = self.lists.get(l).cloned().unwrap_or_default();
+            prop_assert_eq!(copy, self.t.list(*l).unwrap());
+        }
         for id in texts.iter().chain(self.texts.keys()) {
             let copy = self.texts.get(id).map_or("", String::as_str);
             prop_assert_eq!(copy, self.t.text_of(*id).unwrap().to_string());
@@ -489,7 +507,7 @@ proptest! {
     fn what_each_call_returns_is_the_document(acts in prop::collection::vec(act(), 1..80)) {
         let mut rs: Vec<Replica> = ["a", "b", "c"]
             .iter()
-            .map(|w| Replica { t: Text::new(w), text: String::new(), texts: HashMap::new(), maps: HashMap::new() })
+            .map(|w| Replica { t: Text::new(w), text: String::new(), texts: HashMap::new(), maps: HashMap::new(), lists: HashMap::new() })
             .collect();
         // Messages in flight: to whom, from whom, what.
         let mut wire: Vec<(usize, usize, Vec<u8>)> = Vec::new();
@@ -520,7 +538,7 @@ proptest! {
                 }
                 Act::TypeIn(w, k, at, s) => {
                     let r = &mut rs[w];
-                    let (texts, _) = r.reached();
+                    let (texts, _, _) = r.reached();
                     if texts.is_empty() { continue; }
                     let id = texts[k % texts.len()];
                     let at = boundary(&r.t.text_of(id).unwrap().to_string(), at);
@@ -530,7 +548,7 @@ proptest! {
                 }
                 Act::DeleteIn(w, k, x, y) => {
                     let r = &mut rs[w];
-                    let (texts, _) = r.reached();
+                    let (texts, _, _) = r.reached();
                     if texts.is_empty() { continue; }
                     let id = texts[k % texts.len()];
                     let s = r.t.text_of(id).unwrap().to_string();
@@ -541,20 +559,36 @@ proptest! {
                 }
                 Act::Set(w, m, k, v) => {
                     let r = &mut rs[w];
-                    let (_, maps) = r.reached();
+                    let (_, maps, _) = r.reached();
                     let map = maps[m % maps.len()];
                     let key = keys[k as usize];
                     let c = match v % 6 {
-                        0 | 1 => r.t.set_text(map, key).unwrap().1,
+                        0 => r.t.set_text(map, key).unwrap().1,
+                        1 => r.t.set_list(map, key).unwrap().1,
                         2 => r.t.set_map(map, key).unwrap().1,
                         n => r.t.set(map, key, Value::Int(n as i64)).unwrap(),
                     };
                     r.take(&c);
                     made(&mut wire, w, &c);
                 }
+                Act::List(w, k, op, a, b) => {
+                    let r = &mut rs[w];
+                    let (_, _, lists) = r.reached();
+                    if lists.is_empty() { continue; }
+                    let l = lists[k % lists.len()];
+                    let len = r.t.list(l).unwrap().len();
+                    let c = match op {
+                        0 => r.t.list_insert(l, a % (len + 1), vec![Value::Int(b as i64 % 100)]).unwrap(),
+                        _ if len == 0 => continue,
+                        1 => r.t.list_remove(l, a % len).unwrap(),
+                        _ => r.t.list_move(l, a % len, b % len).unwrap(),
+                    };
+                    r.take(&c);
+                    made(&mut wire, w, &c);
+                }
                 Act::Remove(w, m, k) => {
                     let r = &mut rs[w];
-                    let (_, maps) = r.reached();
+                    let (_, maps, _) = r.reached();
                     let c = r.t.remove(maps[m % maps.len()], keys[k as usize]).unwrap();
                     r.take(&c);
                     made(&mut wire, w, &c);

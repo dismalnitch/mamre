@@ -43,7 +43,19 @@ pub enum Held {
     Text(TextId),
     /// A map of its own.
     Map(MapId),
+    /// A list of its own (#82).
+    List(ListId),
 }
+
+/// A list in the document (#82): values in order, each item shown once
+/// however it's moved. One a map key made ([`Text::set_list`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ListId(pub(crate) Lv);
+
+/// An item in a list (#82): the same through every move, so a selection
+/// or a reference to it can follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ItemId(pub(crate) Lv);
 
 /// A key's latest write, who made it, and the writes made at the same
 /// time that it beat (#70): what lets an editor say "Kat also set this".
@@ -83,6 +95,8 @@ pub struct Changes {
     /// them ([`Text::get`]). A write that lost to a later one is listed
     /// too, since who also set a key changed.
     pub maps: Vec<(MapId, Vec<String>)>,
+    /// The lists that changed, in order: reread them ([`Text::list`]).
+    pub lists: Vec<ListId>,
     /// For an edit made here: its new events, as a message for every other
     /// replica (as [`Text::receive`] reads). Any replica that has
     /// everything else this one has is level with it once it reads this.
@@ -96,6 +110,7 @@ impl Changes {
         self.edits.is_empty()
             && self.texts.is_empty()
             && self.maps.is_empty()
+            && self.lists.is_empty()
             && self.send.is_none()
     }
 }
@@ -148,13 +163,14 @@ impl<M: Measure> Text<M> {
     /// What changed from event `fresh` on (all new since), with the text's
     /// `edits`, and for a `local` edit, the message to send.
     pub(crate) fn changes(&mut self, fresh: Lv, edits: Vec<Edit>, local: bool) -> Changes {
-        let (texts, maps) = self.elsewhere(fresh);
+        let (texts, maps, lists) = self.elsewhere(fresh);
         let len = self.log.len();
         let send = (local && len > fresh).then(|| self.message(fresh..len));
         Changes {
             edits,
             texts,
             maps,
+            lists,
             send,
         }
     }
@@ -172,8 +188,9 @@ impl<M: Measure> Text<M> {
     pub(crate) fn elsewhere(
         &mut self,
         fresh: Lv,
-    ) -> (Vec<(TextId, Vec<Edit>)>, Vec<(MapId, Vec<String>)>) {
+    ) -> (Vec<(TextId, Vec<Edit>)>, Vec<(MapId, Vec<String>)>, Vec<ListId>) {
         let mut dirty: BTreeSet<Lv> = BTreeSet::new();
+        let mut lists: BTreeSet<Lv> = BTreeSet::new();
         let mut maps: BTreeMap<Option<Lv>, BTreeSet<String>> = BTreeMap::new();
         for lv in fresh..self.log.len() {
             if let Some((map, key, value)) = self.log.write(lv) {
@@ -182,7 +199,11 @@ impl<M: Measure> Text<M> {
                     self.texts.entry(lv).or_insert_with(Inner::new);
                 }
             } else if let Some(t) = self.log.target(lv) {
-                dirty.insert(t);
+                if self.log.container_kind(t) == Some(ContainerKind::List) {
+                    lists.insert(t);
+                } else {
+                    dirty.insert(t);
+                }
             }
         }
         let mut texts = Vec::new();
@@ -199,7 +220,7 @@ impl<M: Measure> Text<M> {
             .into_iter()
             .map(|(m, keys)| (MapId(m), keys.into_iter().collect()))
             .collect();
-        (texts, maps)
+        (texts, maps, lists.into_iter().map(ListId).collect())
     }
 
     /// Runs `f`, which makes events in the log, as a step (see
@@ -232,9 +253,11 @@ impl<M: Measure> Text<M> {
         match value {
             Value::New(ContainerKind::Text) => Held::Text(TextId(by)),
             Value::New(ContainerKind::Map) => Held::Map(MapId(Some(by))),
+            Value::New(ContainerKind::List) => Held::List(ListId(by)),
             Value::Ref(r) => match self.log.container_kind(r) {
                 Some(ContainerKind::Text) => Held::Text(TextId(r)),
                 Some(ContainerKind::Map) => Held::Map(MapId(Some(r))),
+                Some(ContainerKind::List) => Held::List(ListId(r)),
                 // Nothing here writes one, and a peer that does names an
                 // event: show it as the reference it is.
                 None => Held::Value(Value::Ref(r)),
@@ -293,6 +316,72 @@ impl<M: Measure> Text<M> {
             );
             Ok((MapId(Some(v[0])), v))
         })
+    }
+
+    /// Sets `key` in `map` to a new, empty list of its own (#82): its id.
+    /// As [`set_text`](Self::set_text).
+    pub fn set_list(&mut self, map: MapId, key: &str) -> Result<(ListId, Changes), TextError> {
+        self.check_map(map)?;
+        self.write(|t| {
+            let v = t.log.add_set(map.0, t.me, t.books.version(), key, Value::New(ContainerKind::List));
+            Ok((ListId(v[0]), v))
+        })
+    }
+
+    fn check_list(&self, list: ListId) -> Result<Vec<(Lv, Value)>, TextError> {
+        if self.log.container_kind(list.0) != Some(ContainerKind::List) {
+            return Err(TextError::NoSuchList(list));
+        }
+        Ok(self.log.list(list.0, self.books.version()))
+    }
+
+    /// List `list`'s items, in order, each once: its id (the same through
+    /// every move) and its value. `None` if it isn't one of this
+    /// document's.
+    pub fn list(&self, list: ListId) -> Option<Vec<(ItemId, Value)>> {
+        let items = self.check_list(list).ok()?;
+        Some(items.into_iter().map(|(i, v)| (ItemId(i), v)).collect())
+    }
+
+    /// Puts `values` in list `list` at index `index`, before the item
+    /// there (at the end if it's the length): plain values only, as
+    /// [`set`](Self::set) takes. A step of its own, as any edit is.
+    pub fn list_insert(&mut self, list: ListId, index: usize, values: Vec<Value>) -> Result<Changes, TextError> {
+        let len = self.check_list(list)?.len();
+        if index > len {
+            return Err(TextError::IndexOutOfBounds { index, len });
+        }
+        if values.iter().any(|v| matches!(v, Value::Ref(_) | Value::New(_))) {
+            return Err(TextError::NotAPlainValue);
+        }
+        self.write(|t| Ok(((), t.log.list_insert(list.0, t.me, t.books.version(), index, values))))
+            .map(|(_, c)| c)
+    }
+
+    /// Takes item `index` out of list `list`.
+    pub fn list_remove(&mut self, list: ListId, index: usize) -> Result<Changes, TextError> {
+        let len = self.check_list(list)?.len();
+        if index >= len {
+            return Err(TextError::IndexOutOfBounds { index, len });
+        }
+        self.write(|t| Ok(((), t.log.list_remove(list.0, t.me, t.books.version(), index))))
+            .map(|(_, c)| c)
+    }
+
+    /// Moves item `from` of list `list` to index `to` of the list without
+    /// it (as `Vec::remove` then `insert`), keeping its id. Of moves of
+    /// one item made at once, the latest wins; an undo of a move wins over
+    /// a move made since (#82).
+    pub fn list_move(&mut self, list: ListId, from: usize, to: usize) -> Result<Changes, TextError> {
+        let len = self.check_list(list)?.len();
+        if from >= len {
+            return Err(TextError::IndexOutOfBounds { index: from, len });
+        }
+        if to >= len {
+            return Err(TextError::IndexOutOfBounds { index: to, len: len - 1 });
+        }
+        self.write(|t| Ok(((), t.log.list_move(list.0, t.me, t.books.version(), from, to))))
+            .map(|(_, c)| c)
     }
 
     /// Removes `key` from `map`. A key that holds nothing here is left
