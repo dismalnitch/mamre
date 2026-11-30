@@ -12,6 +12,11 @@
 //! move wins, everywhere. An undo of a move brings the original back as
 //! itself, and that's the latest, so the undo wins, even over a move made
 //! since. The others are still in the sequence, hidden.
+//!
+//! And undo and redo put every item their step touched back where it
+//! showed just before that step (decided 2026-11-30), even where someone
+//! else's move or remove won in between: where reviving the place doesn't
+//! do it, a copy of it goes there.
 
 use std::collections::HashMap;
 
@@ -266,5 +271,70 @@ impl<T: Clone> OpLog<T> {
             .filter(|p| p.shown)
             .map(|p| (p.item, p.value))
             .collect()
+    }
+
+    /// The items a step's events `evs` in list `list` touched (#82): what
+    /// they put in, took out or brought back. Read at `now`, the version
+    /// before the undo or redo reversing them.
+    pub(crate) fn items_touched(&self, list: Lv, evs: &[Lv], now: &[Lv]) -> Vec<Lv> {
+        let own = self.list_log(list);
+        let mut books = Accountant::new();
+        books.merge(&own, now);
+        evs.iter()
+            .map(|&e| match own.op(e) {
+                crate::oplog::Op::Insert { .. } => self.list_item(e),
+                crate::oplog::Op::Delete { .. } => self.list_item(books.deleted_by(&own, e)),
+                crate::oplog::Op::Undelete { target } => self.list_item(books.deleted_by(&own, target)),
+                _ => unreachable!("a list holds value inserts, deletes and undeletes"),
+            })
+            .collect()
+    }
+
+    /// Where `item` shows at `version`: its list and the place there.
+    fn showing(&self, item: Lv, version: &[Lv]) -> Option<(Lv, Lv)> {
+        if self.is_node(item) {
+            let at = *self.placement(version).get(&item)?;
+            return Some((at.list, at.place));
+        }
+        let list = self.target(item)?;
+        if !self.closure(version)[list] {
+            return None;
+        }
+        let p = self.list_places(list, version).into_iter().find(|p| p.shown && p.item == item)?;
+        Some((list, p.place))
+    }
+
+    /// Puts each of `items` back where it showed at `before`, after an undo
+    /// or redo made up to `v` (#82, as decided 2026-11-30): undo and redo
+    /// put every item their step touched where it showed just before the
+    /// step they reverse, even where someone else's move or remove won in
+    /// between. Where reviving didn't do it (another writer deleted the
+    /// place too, or a later place shows), a copy of the place goes where
+    /// it was, and shows, being the latest. Returns the version after.
+    pub(crate) fn put_back(&mut self, agent: crate::AgentId, mut v: Vec<Lv>, before: &[Lv], items: &[Lv]) -> Vec<Lv> {
+        let mut done = std::collections::HashSet::new();
+        for &item in items {
+            if !done.insert(item) {
+                continue;
+            }
+            let Some((list, place)) = self.showing(item, before) else {
+                continue;
+            };
+            if self.showing(item, &v) == Some((list, place)) {
+                continue;
+            }
+            // Where it was: before the first place after it then that's
+            // still here, or after the last one before it, or at the end.
+            let then = self.list_places(list, before);
+            let now = self.list_places(list, &v);
+            let at = |lv: Lv| now.iter().find(|p| p.place == lv).map(|p| p.pos);
+            let i = then.iter().position(|p| p.place == place).expect("it showed there");
+            let pos = at(place)
+                .or_else(|| then[i + 1..].iter().find_map(|p| at(p.place)))
+                .or_else(|| then[..i].iter().rev().find_map(|p| at(p.place).map(|x| x + 1)))
+                .unwrap_or(now.len());
+            v = self.add_list_paste(list, agent, &v, pos, &[place]);
+        }
+        v
     }
 }

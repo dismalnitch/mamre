@@ -99,13 +99,63 @@ fn concurrent_moves_show_an_item_once_and_undo_wins() {
     talk(&mut a, &mut b);
     assert_eq!(ints(&a, l), ints(&b, theirs));
     assert_eq!(ints(&a, l).iter().filter(|&&n| n == 1).count(), 1);
-    // An undo of the move that lost changes nothing anyone sees: b's
-    // delete of the original still stands, and b's move still shows.
-    let shown = ints(&a, l);
+    // An undo of the move that lost puts the item back where it was
+    // before it, as any undo does (decided 2026-11-30), over b's moves.
+    let _ = a.undo().unwrap();
+    assert_eq!(ints(&a, l), [1, 2, 3]);
+    talk(&mut a, &mut b);
+    assert_eq!(ints(&a, l), [1, 2, 3]);
+    assert_eq!(ints(&b, theirs), [1, 2, 3]);
+}
+
+/// Scenario 1 (2026-11-30): I cut and paste an item, and lose the paste
+/// to someone moving it at once. Undo puts it back where I cut it from;
+/// redo puts it where it showed before the undo.
+#[test]
+fn undo_of_a_paste_that_lost_puts_it_back() {
+    let mut a = Text::new("a");
+    let mut b = Text::new("b");
+    let (l, _) = a.set_list(MapId::ROOT, "l").unwrap();
+    let _ = a.list_insert(l, 0, vals(&[1, 2, 3, 4])).unwrap();
+    talk(&mut a, &mut b);
+    let theirs = list_of(&b, "l");
+    // At once: a moves 2 to the end; b moves it to the front, later.
+    let _ = a.list_move(l, 1, 3).unwrap();
+    let _ = b.list_move(theirs, 1, 0).unwrap();
+    let _ = b.list_move(theirs, 0, 0).unwrap();
+    talk(&mut a, &mut b);
+    let lost = ints(&a, l);
+    assert_eq!(lost, ints(&b, theirs));
     let _ = a.undo().unwrap();
     talk(&mut a, &mut b);
-    assert_eq!(ints(&a, l), shown);
-    assert_eq!(ints(&b, theirs), shown);
+    assert_eq!(ints(&a, l), [1, 2, 3, 4]);
+    assert_eq!(ints(&b, theirs), [1, 2, 3, 4]);
+    let _ = a.redo().unwrap();
+    talk(&mut a, &mut b);
+    assert_eq!(ints(&a, l), lost);
+    assert_eq!(ints(&b, theirs), lost);
+}
+
+/// Scenario 2 (2026-11-30): I cut an item someone else moved at once, so
+/// it stayed where they put it. Undo puts it back where it was before my
+/// cut.
+#[test]
+fn undo_of_a_cut_that_lost_puts_it_back() {
+    let mut a = Text::new("a");
+    let mut b = Text::new("b");
+    let (l, _) = a.set_list(MapId::ROOT, "l").unwrap();
+    let _ = a.list_insert(l, 0, vals(&[1, 2, 3])).unwrap();
+    talk(&mut a, &mut b);
+    let theirs = list_of(&b, "l");
+    let _ = a.list_remove(l, 0).unwrap();
+    let _ = b.list_move(theirs, 0, 2).unwrap();
+    talk(&mut a, &mut b);
+    // The move won: 1 is where b put it.
+    assert_eq!(ints(&a, l), [2, 3, 1]);
+    let _ = a.undo().unwrap();
+    talk(&mut a, &mut b);
+    assert_eq!(ints(&a, l), [1, 2, 3]);
+    assert_eq!(ints(&b, theirs), [1, 2, 3]);
 }
 
 #[test]

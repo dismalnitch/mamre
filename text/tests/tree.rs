@@ -205,6 +205,46 @@ fn undo_puts_a_moved_node_back_and_redo_moves_it_again() {
 }
 
 #[test]
+fn undo_of_a_move_that_lost_puts_the_node_back() {
+    let (mut t, roots, [_, b, c]) = abc();
+    let mut u = Text::new("u");
+    talk(&mut t, &mut u);
+    let uroots = list_of(&u, MapId::ROOT, "roots");
+    let ua = u.list(uroots).unwrap()[0].1.clone().map();
+    let uc = u.list(kids(&u, ua)).unwrap()[0].1.clone().map();
+    // At once: t moves c under b; u moves it to the roots, later.
+    let _ = t.move_node(c, kids(&t, b), 0).unwrap();
+    let _ = u.move_node(uc, uroots, 0).unwrap();
+    let _ = u.move_node(uc, uroots, 2).unwrap();
+    talk(&mut t, &mut u);
+    assert_eq!(outline(&t, roots), "a b c");
+    // t's undo puts c back under a, where it was before t's move.
+    let _ = t.undo().unwrap();
+    talk(&mut t, &mut u);
+    assert_eq!(outline(&t, roots), "a(c) b");
+    assert_eq!(outline(&u, uroots), "a(c) b");
+}
+
+#[test]
+fn undo_of_a_remove_that_lost_puts_the_node_back() {
+    let (mut t, roots, [a, _, _]) = abc();
+    let mut u = Text::new("u");
+    talk(&mut t, &mut u);
+    let uroots = list_of(&u, MapId::ROOT, "roots");
+    let _ = t.list_remove(kids(&t, a), 0).unwrap();
+    let ub = u.list(uroots).unwrap()[1].1.clone().map();
+    let ua = u.list(uroots).unwrap()[0].1.clone().map();
+    let uc = u.list(kids(&u, ua)).unwrap()[0].1.clone().map();
+    let _ = u.move_node(uc, kids(&u, ub), 0).unwrap();
+    talk(&mut t, &mut u);
+    assert_eq!(outline(&t, roots), "a b(c)", "the move won");
+    let _ = t.undo().unwrap();
+    talk(&mut t, &mut u);
+    assert_eq!(outline(&t, roots), "a(c) b");
+    assert_eq!(outline(&u, uroots), "a(c) b");
+}
+
+#[test]
 fn a_removed_node_goes_with_what_is_under_it_and_undo_brings_it_back_where_it_was() {
     let (mut t, roots, [a, b, c]) = abc();
     let _ = t.move_node(c, kids(&t, b), 0).unwrap();

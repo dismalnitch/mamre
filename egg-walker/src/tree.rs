@@ -20,7 +20,8 @@
 //! alive, hidden: it's what the node falls back to if the move is skipped
 //! (two people moving two nodes each under the other at once) or undone.
 //! So a move either happens or doesn't: it never takes a node away
-//! without putting it somewhere. A move within one list is #82's, a delete
+//! without putting it somewhere. An undo of it puts the node back where
+//! it was, even over someone else's move at once (as for any list item). A move within one list is #82's, a delete
 //! and a copy. Removing a node removes every place it has.
 
 use std::collections::HashMap;

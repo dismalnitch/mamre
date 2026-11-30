@@ -460,8 +460,9 @@ impl<M: Measure> Text<M> {
 
     /// Moves item `from` of list `list` to index `to` of the list without
     /// it (as `Vec::remove` then `insert`), keeping its id. Of moves of
-    /// one item made at once, the latest wins; an undo of a move wins over
-    /// a move made since (#82).
+    /// one item made at once, the latest wins. An undo of a move puts the
+    /// item back where it was before it, over any move or remove made at
+    /// once or since (#82); a redo, where it was before the undo.
     pub fn list_move(&mut self, list: ListId, from: usize, to: usize) -> Result<Changes, TextError> {
         let len = self.check_list(list)?.len();
         if from >= len {

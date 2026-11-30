@@ -382,6 +382,14 @@ impl Accountant {
         // shows again.
         let mut texts: Vec<(Lv, Vec<Lv>)> = texts.into_iter().collect();
         texts.sort_by_key(|(_, evs)| *evs.last().expect("a container the step touched"));
+        // The list items the step touched, to put back where they showed
+        // before it, once the step's own events are reversed.
+        let mut items = Vec::new();
+        for (c, evs) in &texts {
+            if log.container_kind(*c) == Some(ContainerKind::List) {
+                items.extend(log.items_touched(*c, evs, &now));
+            }
+        }
         for (c, evs) in texts {
             v = match log.container_kind(c) {
                 Some(ContainerKind::List) => {
@@ -393,6 +401,10 @@ impl Accountant {
                     self.reverse_text(log, &own, agent, &now, v, c, &evs)
                 }
             };
+        }
+        if !items.is_empty() {
+            let before = log.event(events[0]).parents;
+            v = log.put_back(agent, v, &before, &items);
         }
         if !writes.is_empty() {
             let before = log.event(events[0]).parents;
