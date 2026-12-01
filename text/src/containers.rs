@@ -248,7 +248,7 @@ impl<M: Measure> Text<M> {
     /// Runs `f`, which makes events in the log, as a step (see
     /// [`stepped`](Self::stepped)): the root text and the containers
     /// caught up with them, and what changed.
-    fn write<R>(
+    pub(crate) fn write<R>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<(R, Vec<Lv>), TextError>,
     ) -> Result<(R, Changes), TextError> {
@@ -350,7 +350,7 @@ impl<M: Measure> Text<M> {
         })
     }
 
-    fn check_list(&self, list: ListId) -> Result<Vec<(Lv, Value)>, TextError> {
+    pub(crate) fn check_list(&self, list: ListId) -> Result<Vec<(Lv, Value)>, TextError> {
         if self.log.container_kind(list.0) != Some(ContainerKind::List) {
             return Err(TextError::NoSuchList(list));
         }
