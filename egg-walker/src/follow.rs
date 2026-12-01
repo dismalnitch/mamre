@@ -248,7 +248,8 @@ impl Moves {
 
     /// Rebuilds the copies from every move in the log up to `version`.
     /// Nothing's watched for its own sake after a load, and nothing's
-    /// pinned until the books pin ranges' and comments' ends again.
+    /// pinned until the books pin ranges' and comments' ends, and the
+    /// characters maps refer to (#6), again.
     pub(crate) fn rebuild<T: Clone>(&mut self, log: &OpLog<T>, version: &[Lv]) {
         *self = Moves::default();
         let holds = log.closure(version);

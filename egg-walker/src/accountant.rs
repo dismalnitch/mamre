@@ -332,6 +332,16 @@ impl Accountant {
         }
     }
 
+    /// Pins `items`, characters a map's value refers to (#6): the ends of
+    /// a thing pinned to the text in a list of the app's, a stroke of ink,
+    /// say. They're watched for as long as the books are kept, wherever
+    /// they are, following moves, as ranges' and comments' ends are.
+    fn pin_items(&mut self, items: &[Lv]) {
+        for &item in items {
+            self.moves.pin(&mut self.anchors, &self.ids, item);
+        }
+    }
+
     /// The ranges covering position `pos`.
     pub fn ranges_at(&self, pos: usize) -> Vec<crate::AuthorRange> {
         self.ranges()
@@ -400,6 +410,8 @@ impl Accountant {
                 })
                 .collect();
             self.pin_ends(log, &all);
+            let refs = text_refs(log, &(0..log.len()).filter(|&lv| log.contains(&self.version, lv)).collect::<Vec<_>>());
+            self.pin_items(&refs);
         }
         if self.comments.stale {
             self.comments = crate::comments::Comments::new(self.ids.len());
@@ -413,6 +425,7 @@ impl Accountant {
         let (_, mut new) = log.diff(&self.version, &to);
         new.sort_unstable();
         let copied = copied_among(log, &new);
+        let refs = text_refs(log, &new);
         new.retain(|&lv| log.kind(lv) == crate::oplog::Kind::Aside);
         let out = log.changes_kept(
             &self.version,
@@ -431,6 +444,7 @@ impl Accountant {
         self.comments.take_in(log, &new, &self.ids);
         self.moves.take_in(&copied, &mut self.anchors, &self.ids);
         self.pin_ends(log, &new);
+        self.pin_items(&refs);
         self.version = to;
         self.recent.keep(&self.version, &self.ids.ids, &self.blocks);
         out
@@ -523,6 +537,20 @@ impl Accountant {
             moves: crate::follow::Moves::stale(),
         })
     }
+}
+
+/// The characters that map writes among `events` refer to (#6): what
+/// [`Value::Ref`](crate::Value::Ref) names that the text inserted.
+fn text_refs<T: Clone>(log: &OpLog<T>, events: &[Lv]) -> Vec<Lv> {
+    events
+        .iter()
+        .filter_map(|&lv| match log.write(lv) {
+            Some((_, _, Some(crate::Value::Ref(r)))) if *r < log.len() && log.kind(*r) == crate::oplog::Kind::Insert => {
+                Some(*r)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The copies pastes and moves made among `events` (sorted), in runs.

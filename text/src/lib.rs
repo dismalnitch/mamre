@@ -25,6 +25,11 @@
 //! explicit mark on a character, not syntax in the text, so `#` in code or
 //! `\section` in LaTeX mean nothing here.
 //!
+//! Things pinned to the text, strokes of ink, say, are in the history with
+//! it: [`pin`](Text::pin) one to a span, in a set of the app's, and it
+//! follows its characters, undone and synced with the text (see
+//! `pins.rs`).
+//!
 //! Text can be set in a direction of its own, apart from what's round it:
 //! an [`Isolate`], marked with [`mark_isolate`](Text::mark_isolate). It's
 //! in the history as the text is, and it isn't text: see `isolates.rs`.
@@ -49,6 +54,7 @@ mod containers;
 mod isolates;
 mod paragraphs;
 mod piece;
+mod pins;
 mod units;
 
 mod reconcile;
@@ -57,6 +63,7 @@ pub use containers::{Also, Changes, Held, ItemId, ListId, MapId, TextId, Written
 pub use isolates::{Direction, Isolate, IsolateId};
 pub use mamre_egg_walker::{Action, ContainerKind, Value, serde_json};
 pub use paragraphs::{Kind, Paragraph};
+pub use pins::Pin;
 use piece::Piece;
 
 /// One writer's replica of a document: the text, its history, and the
@@ -218,6 +225,14 @@ pub enum TextError {
     NotANode(MapId),
     /// The move would put a node under itself (#71).
     UnderItself,
+    /// That map isn't a thing pinned to the text in this document (#6), or
+    /// isn't in a set now.
+    NotAPin(MapId),
+    /// A thing is pinned to no bytes: it needs one character at least.
+    EmptySpan,
+    /// A pinned thing's field is keyed by one of mamre's own: `start` or
+    /// `end` (#6).
+    ReservedKey(String),
 }
 
 /// Why a message couldn't be read: damaged, or not one of ours. Nothing
@@ -261,6 +276,9 @@ impl fmt::Display for TextError {
             }
             TextError::NotANode(_) => write!(f, "no such node in this document's tree"),
             TextError::UnderItself => write!(f, "a node can't go under itself"),
+            TextError::NotAPin(_) => write!(f, "no such pinned thing in this document"),
+            TextError::EmptySpan => write!(f, "a thing is pinned to one character at least"),
+            TextError::ReservedKey(key) => write!(f, "{key:?} is a pinned thing's own field"),
         }
     }
 }
