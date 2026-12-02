@@ -1,10 +1,11 @@
 //! A merge's window, for a log with moves: the stretch of a replay where
 //! something is concurrent. It starts from a version every event in it
-//! saw, whose document is known by identity; replays its events with the
-//! copies' rules on runs (see `runs.rs`); and hands out the changes that
-//! take the document from what it holds (the start, and the replayed
-//! events it already has) to all of it, found by comparing the two by
-//! identity, run by run.
+//! saw, whose document is known by identity (with a range move in the
+//! history, from nothing: see `walk_moves`, mamre#61); replays its events
+//! with the copies' rules on runs (see `runs.rs`); and hands out the
+//! changes that take the document from what it holds (the start, and the
+//! replayed events it already has) to all of it, found by comparing the
+//! two by identity, run by run.
 //!
 //! In debug builds each window is replayed by `copies.rs` too, item by
 //! item, and the two must agree (unless built with the `perf` feature).

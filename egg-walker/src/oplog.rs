@@ -1644,7 +1644,7 @@ impl<T> OpLog<T> {
     /// Everything `version` includes, as spans, each inside one run. A run
     /// is included up to some event, so this costs what the runs do, not
     /// the events.
-    fn closure_spans(&self, version: &[Lv]) -> Vec<Range<Lv>> {
+    pub(crate) fn closure_spans(&self, version: &[Lv]) -> Vec<Range<Lv>> {
         // How far into each run is included.
         let mut upto = vec![0; self.runs.len()];
         let mut stack: Vec<Lv> = version.to_vec();

@@ -741,6 +741,22 @@ impl<T: Clone> OpLog<T> {
             .any(|run| matches!(run.op, crate::oplog::RunOp::Move { .. }))
     }
 
+    /// Whether `from` or `to` holds a range move: then a merge replays
+    /// from nothing (#61, see `walk_moves`).
+    fn range_moves_in(&self, from: &[Lv], to: &[Lv]) -> bool {
+        let moves: Vec<Lv> = self
+            .runs
+            .iter()
+            .filter(|run| matches!(run.op, crate::oplog::RunOp::Move { .. }))
+            .map(|run| run.start)
+            .collect();
+        if moves.is_empty() {
+            return false;
+        }
+        let (f, t) = (self.closure(from), self.closure(to));
+        moves.iter().any(|&m| f[m] || t[m])
+    }
+
     /// The walk, as the accountant asks: identities kept, and with moves,
     /// the blocks too, and the base's books found from the `recent` ones.
     fn walk_into_kept(
@@ -803,6 +819,20 @@ impl<T: Clone> OpLog<T> {
     ) -> (Changes<'_, T>, Stats) {
         let mut out = Changes::new(self);
         let (old, new, base) = self.conflict(from, to);
+        // With a range move in what's merged, a window starts from nothing
+        // (#61): it replays everything up to where it opens as events the
+        // document already has. A window from a later start has one record
+        // per item that shows, by root; the full replay also has the
+        // tombstones, the originals moves took, and every record's own
+        // origins. Without moves none of that matters, as Eg-walker shows.
+        // With them it does: an insert a move redirects into its copies
+        // gets origins that aren't next to each other, so placing it
+        // passes over records its author never saw, old tombstones
+        // included; and a spot's right origin can be an original a move
+        // took, which a later start has only at its copy. Critical
+        // stretches still apply as they are. Range moves are legacy since
+        // #68, so the cost falls only on histories made before it.
+        let exact = self.range_moves_in(from, to);
         // A window works by identity, so they're always kept here.
         out.ids = Some(match known {
             Some(known) => known.clone(),
@@ -860,6 +890,17 @@ impl<T: Clone> OpLog<T> {
                 } else {
                     // Once open, a window runs to the end.
                     let w = window.get_or_insert_with(|| {
+                        if exact {
+                            // From nothing, with what the document has
+                            // to here: everything up to the start.
+                            let mut w = crate::merge::Window::new(&Ids::default());
+                            for span in self.closure_spans(&start) {
+                                for e in span {
+                                    w.step(e, false);
+                                }
+                            }
+                            return w;
+                        }
                         let ids = if fresh {
                             out.ids.clone().expect("kept")
                         } else {

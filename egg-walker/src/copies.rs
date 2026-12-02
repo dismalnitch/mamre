@@ -16,7 +16,8 @@
 //! root (the insert it descends from: who it is). Deletes, undeletes and
 //! marks act on the root, so they follow an item wherever it's moved. A
 //! window's starting document is a record for each item, its key the
-//! item's root.
+//! item's root. That's the document at its start only with no range move
+//! in the history: the walk starts those windows from nothing (mamre#61).
 //!
 //! A move is fixed when it's made, at its own version: it covers every
 //! record drawn from the first visible item of its range to the last,
@@ -1364,7 +1365,9 @@ pub fn inert<T: Clone>(log: &OpLog<T>) -> Vec<Lv> {
 
 /// The items at `version`, by root, replayed from `start` flatly (every
 /// event after `start` must include it), each flat step checked against a
-/// rebuild: for testing the window against the reference.
+/// rebuild: for testing the window against the reference. From a start
+/// other than nothing, it can read differently from the reference
+/// (mamre#61): the walk never does that.
 #[doc(hidden)]
 pub fn from_start<T: Clone>(log: &OpLog<T>, start: &[Lv], version: &[Lv]) -> Option<Vec<Lv>> {
     let base = identities(log, start);
