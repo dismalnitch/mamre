@@ -392,34 +392,33 @@ impl Accountant {
     pub fn merge<'a, T: Clone>(&mut self, log: &'a OpLog<T>, to: &[Lv]) -> Vec<Change<'a, T>> {
         let to = log.union(&self.version, to);
         // Ranges read from a file are rebuilt from the log first.
+        // What the books hold already, for rebuilding what a file left
+        // stale: worked out once, as it costs the whole log.
+        let held = (self.ranges.stale || self.moves.stale || self.comments.stale)
+            .then(|| log.closure(&self.version));
+        let held_asides = || -> Vec<Lv> {
+            let held = held.as_ref().expect("worked out when something's stale");
+            (0..log.len())
+                .filter(|&lv| held[lv] && log.kind(lv) == crate::oplog::Kind::Aside)
+                .collect()
+        };
         if self.ranges.stale {
             self.ranges = Default::default();
             self.ranges.resize(self.ids.len());
-            let all: Vec<Lv> = (0..log.len())
-                .filter(|&lv| {
-                    log.kind(lv) == crate::oplog::Kind::Aside && log.contains(&self.version, lv)
-                })
-                .collect();
+            let all = held_asides();
             self.ranges.take_in(log, &all, &self.ids);
         }
         if self.moves.stale {
             self.moves.rebuild(log, &self.version);
-            let all: Vec<Lv> = (0..log.len())
-                .filter(|&lv| {
-                    log.kind(lv) == crate::oplog::Kind::Aside && log.contains(&self.version, lv)
-                })
-                .collect();
+            let all = held_asides();
             self.pin_ends(log, &all);
-            let refs = text_refs(log, &(0..log.len()).filter(|&lv| log.contains(&self.version, lv)).collect::<Vec<_>>());
+            let held = held.as_ref().expect("worked out when something's stale");
+            let refs = text_refs(log, &(0..log.len()).filter(|&lv| held[lv]).collect::<Vec<_>>());
             self.pin_items(&refs);
         }
         if self.comments.stale {
             self.comments = crate::comments::Comments::new(self.ids.len());
-            let all: Vec<Lv> = (0..log.len())
-                .filter(|&lv| {
-                    log.kind(lv) == crate::oplog::Kind::Aside && log.contains(&self.version, lv)
-                })
-                .collect();
+            let all = held_asides();
             self.comments.take_in(log, &all, &self.ids);
         }
         let (_, mut new) = log.diff(&self.version, &to);

@@ -280,11 +280,22 @@ impl<T: Clone> OpLog<T> {
         let own = self.list_log(list);
         let mut books = Accountant::new();
         books.merge(&own, now);
+        // The items each delete or undelete names, read all at once.
+        let deletes: Vec<Lv> = evs
+            .iter()
+            .filter_map(|&e| match own.op(e) {
+                crate::oplog::Op::Delete { .. } => Some(e),
+                crate::oplog::Op::Undelete { target } => Some(target),
+                _ => None,
+            })
+            .collect();
+        let mut removed = books.deleted_by_each(&own, &deletes).into_iter();
         evs.iter()
             .map(|&e| match own.op(e) {
                 crate::oplog::Op::Insert { .. } => self.list_item(e),
-                crate::oplog::Op::Delete { .. } => self.list_item(books.deleted_by(&own, e)),
-                crate::oplog::Op::Undelete { target } => self.list_item(books.deleted_by(&own, target)),
+                crate::oplog::Op::Delete { .. } | crate::oplog::Op::Undelete { .. } => {
+                    self.list_item(removed.next().expect("one for each"))
+                }
                 _ => unreachable!("a list holds value inserts, deletes and undeletes"),
             })
             .collect()

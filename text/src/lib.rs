@@ -233,6 +233,8 @@ pub enum TextError {
     /// A pinned thing's field is keyed by one of mamre's own: `start` or
     /// `end` (#6).
     ReservedKey(String),
+    /// A heading's level is 1 to 15.
+    NotAHeadingLevel(u8),
 }
 
 /// Why a message couldn't be read: damaged, or not one of ours. Nothing
@@ -279,6 +281,7 @@ impl fmt::Display for TextError {
             TextError::NotAPin(_) => write!(f, "no such pinned thing in this document"),
             TextError::EmptySpan => write!(f, "a thing is pinned to one character at least"),
             TextError::ReservedKey(key) => write!(f, "{key:?} is a pinned thing's own field"),
+            TextError::NotAHeadingLevel(l) => write!(f, "{l} isn't a heading's level (1 to 15)"),
         }
     }
 }
@@ -1336,9 +1339,105 @@ impl<M: Measure> Text<M> {
     }
 
     /// Moves section `id`, subsections and all, to byte `to`.
+    ///
+    /// Whole lines move, so lines never run together (#7, question 3):
+    ///
+    /// - Marked on a line's first letter, a section in a text that
+    ///   doesn't end with a newline still ends with one, implied, as in
+    ///   Vim. The last section moved earlier takes the newline before it
+    ///   along to end it; a section moved to the end puts its newline
+    ///   before itself. Two moves, in one step.
+    /// - By paragraph kind, a section starts with its break. Moved to the
+    ///   very start, before a first paragraph with no break of its own,
+    ///   it gives that paragraph one, a plain one, in the same step.
     pub fn move_section(&mut self, id: SectionId, to: usize) -> Result<Changes, TextError> {
         let range = self.section_range(id).ok_or(TextError::NoSuchSection(id))?;
-        self.move_text(range, to)
+        self.local_edits(|t| t.move_section_step(range, to))
+    }
+
+    /// Moves the section at bytes `range` to byte `to`, whole lines, as
+    /// [`move_section`](Self::move_section) says.
+    fn move_section_step(
+        &mut self,
+        range: Range<usize>,
+        to: usize,
+    ) -> Result<Vec<Edit>, TextError> {
+        self.check_range(&range)?;
+        self.check_at(to)?;
+        let len = self.len();
+        let ends_open = len > 0 && self.byte_at(len - 1) != Some(b'\n');
+        let by_break = self.byte_at(range.start) == Some(b'\n');
+        let mut edits = self.move_text_step(range.clone(), to)?;
+        if edits.is_empty() {
+            return Ok(edits);
+        }
+        let n = range.len();
+        if by_break {
+            // Its break leads: before a first paragraph with none, that
+            // paragraph needs one.
+            if to == 0 && self.byte_at(n).is_some_and(|b| b != b'\n') {
+                edits.extend(self.insert_step(n, "\n")?);
+            }
+        } else if ends_open && self.byte_at(len - 1) == Some(b'\n') {
+            if range.end == len && to < range.start {
+                // The last line, its newline implied: the one before it,
+                // now the text's last byte, goes to end it.
+                edits.extend(self.move_text_step(len - 1..len, to + n)?);
+            } else if to == len {
+                // To the end of a text with its last newline implied: its
+                // own newline, now the text's last byte, goes before it.
+                edits.extend(self.move_text_step(len - 1..len, len - n)?);
+            }
+        }
+        Ok(edits)
+    }
+
+    /// The byte at `at`, if there's one.
+    fn byte_at(&self, at: usize) -> Option<u8> {
+        (at < self.len()).then(|| self.rope.slice(at..at + 1).to_string().as_bytes()[0])
+    }
+
+    /// Moves section `id`, subsections and all, to byte `to`, as a heading
+    /// at `level` (1 to 15): its subsections keep their depth under it,
+    /// going as many levels up or down, though none deeper than 15. For an
+    /// outline that re-levels what it moves (#7, question 2: a setting of
+    /// the editor's); [`move_section`](Self::move_section) keeps levels as
+    /// they are. One step: one undo puts back both where it was and its
+    /// levels. A move to where it is only re-levels it.
+    pub fn move_section_at_level(
+        &mut self,
+        id: SectionId,
+        to: usize,
+        level: u8,
+    ) -> Result<Changes, TextError> {
+        if !Kind::of(level).is_heading() {
+            return Err(TextError::NotAHeadingLevel(level));
+        }
+        let range = self.section_range(id).ok_or(TextError::NoSuchSection(id))?;
+        let was = self
+            .sections()
+            .into_iter()
+            .find(|s| s.id == id)
+            .map(|s| s.level)
+            .filter(|&l| Kind::of(l).is_heading())
+            .ok_or(TextError::NoSuchSection(id))?;
+        self.check_at(to)?;
+        self.local_edits(|t| {
+            let mut edits = t.move_section_step(range, to)?;
+            let moved = t.section_range(id).expect("a section moves whole");
+            let shift = |l: u8| (l as i16 + level as i16 - was as i16).clamp(1, 15) as u8;
+            let headings: Vec<(usize, u8)> = t
+                .sections()
+                .into_iter()
+                .filter(|s| moved.contains(&s.at) && s.start == mamre_egg_walker::Start::Heading)
+                .filter(|s| Kind::of(s.level).is_heading() && shift(s.level) != s.level)
+                .map(|s| (s.at, shift(s.level)))
+                .collect();
+            for (at, level) in headings {
+                edits.extend(t.mark_section_step(at, level)?.1);
+            }
+            Ok(edits)
+        })
     }
 
     fn watch(&mut self, pos: usize) -> Lv {

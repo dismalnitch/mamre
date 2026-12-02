@@ -513,3 +513,52 @@ fn start_undo_leaves_the_steps_before_it() {
     assert_eq!(again.text(), "");
     assert!(!again.undo(&mut log));
 }
+
+/// Undo and redo of steps bigger than the books' memory of deletes (a
+/// chapter's delete or move is tens of thousands): what they need is read
+/// from the log, a run at a time (#7), and comes out as with a memory
+/// that holds it all.
+#[test]
+fn steps_bigger_than_the_books_remember_undo_and_redo() {
+    // The same edits by two writers on two logs: one remembering 3
+    // deletes, one the default.
+    let mut logs = [OpLog::new(), OpLog::new()];
+    let mut ws: Vec<Writer> = logs.iter_mut().map(|log| Writer::new(log, "w")).collect();
+    ws[0].books = Accountant::with_window(3);
+    for (w, log) in ws.iter_mut().zip(logs.iter_mut()) {
+        w.type_at(log, 0, "one two three four five");
+        // A delete of ten.
+        log.begin_group(w.me);
+        w.delete(log, 4..14);
+        log.end_group(w.me);
+        assert_eq!(w.text(), "one four five");
+        // A move as a delete and a paste: "four " to the start.
+        log.begin_group(w.me);
+        let sources: Vec<Lv> = (0..5).map(|k| w.books.identities().item(4 + k)).collect();
+        w.delete(log, 4..9);
+        let v = log.add_paste(w.me, w.books.version(), 0, &sources);
+        w.merge(log, &v);
+        log.end_group(w.me);
+        assert_eq!(w.text(), "four one five");
+        // Back and forth, twice.
+        for _ in 0..2 {
+            assert!(w.undo(log));
+            assert_eq!(w.text(), "one four five");
+            assert!(w.undo(log));
+            assert_eq!(w.text(), "one two three four five");
+            assert!(w.redo(log));
+            assert_eq!(w.text(), "one four five");
+            assert!(w.redo(log));
+            assert_eq!(w.text(), "four one five");
+        }
+    }
+    // Each read from the log alone, from nothing, says the same.
+    for log in &logs {
+        let mut books = Accountant::new();
+        let mut doc = Vec::new();
+        for c in books.merge(log, log.version()) {
+            c.apply(&mut doc);
+        }
+        assert_eq!(doc.iter().collect::<String>(), "four one five");
+    }
+}

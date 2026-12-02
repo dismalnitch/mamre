@@ -1077,12 +1077,21 @@ impl<'a, T: Clone> Planner<'a, T> {
         // An undo names something its event saw (mamre#9): a peer could
         // send one that doesn't, and the walk would take it back where it
         // never was.
+        // Each event of a run after its first has the one before it as its
+        // parent, so saw what the first saw, and the run's events before
+        // it: one walk back from the first answers for all of them.
         if let PlannedOp::Undos(ops) = &op {
-            for (k, op) in ops.iter().enumerate() {
-                let (Op::Undelete { target } | Op::Undo { target }) = *op else {
-                    unreachable!("an undo's op")
-                };
-                if !self.saw(&self.new_parents[start + k - self.log.len()], target) {
+            let targets: Vec<Lv> = ops
+                .iter()
+                .map(|op| match *op {
+                    Op::Undelete { target } | Op::Undo { target } => target,
+                    _ => unreachable!("an undo's op"),
+                })
+                .collect();
+            let before: Vec<Lv> = targets.iter().copied().filter(|&t| t < start).collect();
+            let seen = self.saw_each(&self.new_parents[start - self.log.len()], &before);
+            for (k, &target) in targets.iter().enumerate() {
+                if !(seen.contains(&target) || (start..start + k).contains(&target)) {
                     return Err(DecodeError::Invalid("an undo of something its event didn't see"));
                 }
             }
@@ -1117,6 +1126,36 @@ impl<'a, T: Clone> Planner<'a, T> {
             }
         }
         false
+    }
+
+    /// Which of `targets` an event after `parents` saw, as
+    /// [`saw`](Self::saw) says for each, in one walk back.
+    fn saw_each(&self, parents: &[Lv], targets: &[Lv]) -> std::collections::HashSet<Lv> {
+        let mut found = std::collections::HashSet::new();
+        let Some(&low) = targets.iter().min() else {
+            return found;
+        };
+        let want: std::collections::HashSet<Lv> = targets.iter().copied().collect();
+        let base = self.log.len();
+        let mut todo: Vec<Lv> = parents.to_vec();
+        let mut seen: std::collections::HashSet<Lv> = Default::default();
+        while let Some(v) = todo.pop() {
+            if v < low || !seen.insert(v) {
+                continue;
+            }
+            if want.contains(&v) {
+                found.insert(v);
+                if found.len() == want.len() {
+                    break;
+                }
+            }
+            if v >= base {
+                todo.extend(&self.new_parents[v - base]);
+            } else {
+                todo.extend(self.log.parents(v));
+            }
+        }
+        found
     }
 
     /// How many of `run`'s events, from its first, the log has already.
