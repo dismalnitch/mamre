@@ -667,6 +667,34 @@ fn merges_agree(log: &OpLog<char>, versions: &[Vec<Lv>]) {
     }
 }
 
+/// mamre#61: a merge whose window started after a critical stretch (here
+/// at 6, before the move) began from the items that show, without the
+/// tombstones 0 and 4. Typing that went with the move had origins far
+/// apart (just after copy 5' and the document's end), and placing it
+/// passed over those tombstones in the full history but not in the
+/// window: 10–13 landed after 3 instead of before 8.
+#[test]
+fn a_window_after_old_deletes_reads_like_the_reference() {
+    let mut log: OpLog<char> = OpLog::new();
+    let (b, c) = (log.agent("b"), log.agent("c"));
+    let mut v = log.add_insert(c, &[], 0, ['a']); // 0
+    v = log.add_delete(c, &v, 0..1); // 1
+    for pos in [0, 0, 0, 1] {
+        v = log.add_insert(c, &v, pos, ['a']); // 2, 3, 4, 5
+    }
+    v = log.add_delete(c, &v, 0..1); // 6
+    let six = v.clone();
+    v = log.add_insert(c, &v, 0, ['a']); // 7
+    v = log.add_insert(c, &v, 2, ['a']); // 8
+    let moved = log.add_move(b, &six, 0..2, 3); // 9
+    for pos in 2..6 {
+        v = log.add_insert(c, &v, pos, ['a']); // 10..=13
+    }
+    let both = log.union(&moved, &v);
+    assert_eq!(reference::identities(&log, &both), [7, 2, 5, 10, 11, 12, 13, 8, 3]);
+    merges_agree(&log, &[Vec::new(), six, vec![8], moved, v, both]);
+}
+
 /// Two moved blocks starting at the same item, one inside the other:
 /// finding the next element must stop at the outer block's start.
 #[test]

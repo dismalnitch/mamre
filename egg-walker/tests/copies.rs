@@ -321,23 +321,18 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
-    /// Replayed from a start every later event saw, flatly where it can:
-    /// each flat step is as rebuilt, and the end is as the reference has
-    /// it. The start is the last version that everything after included.
+    /// Replayed from nothing, flatly where it can: each flat step is as
+    /// rebuilt, and the end is as the reference has it. Not from a later
+    /// start: one record per item that shows isn't the document there once
+    /// a history has range moves, so the walk always starts their windows
+    /// from nothing (mamre#61; `a_window_after_old_deletes_reads_like_the_reference`
+    /// in `moves.rs` is a history where a later start reads differently).
     #[test]
     fn a_window_is_the_reference(actions in actions(3, 40)) {
         let (log, versions) = history(&actions, 3);
         let Some(end) = versions.last() else { return Ok(()) };
-        let all: Vec<Lv> = (0..log.len()).filter(|&lv| log.contains(end, lv)).collect();
-        // Candidates: each event's own closure, latest first; the first
-        // that every later event (in the end version) includes.
-        let start = all
-            .iter()
-            .rev()
-            .map(|&s| vec![s])
-            .find(|s| all.iter().filter(|&&lv| !log.contains(s, lv)).all(|&lv| log.contains(&[lv], s[0])))
-            .unwrap_or_default();
-        for start in [Vec::new(), start] {
+        {
+            let start: Vec<Lv> = Vec::new();
             if let Some(got) = copies::from_start(&log, &start, end) {
                 prop_assert_eq!(got, copies::identities(&log, end), "from {:?}\n{}", start, describe(&log));
             }
