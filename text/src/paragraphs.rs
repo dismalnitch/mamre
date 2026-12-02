@@ -35,6 +35,10 @@ pub enum Kind {
     Quote,
     Code,
     Equation,
+    /// An object set as a block of its own (#54): a figure, a table, an
+    /// image. What it is lives in a container the editor pins to the
+    /// paragraph's break; the paragraph's own text is its caption.
+    Embed,
     /// A kind from a newer version, kept as it is.
     Other(u8),
 }
@@ -48,6 +52,7 @@ impl Kind {
             Kind::Quote => KINDS,
             Kind::Code => KINDS + 1,
             Kind::Equation => KINDS + 2,
+            Kind::Embed => KINDS + 3,
             Kind::Other(l) => l,
         }
     }
@@ -60,6 +65,7 @@ impl Kind {
             l if l == KINDS => Kind::Quote,
             l if l == KINDS + 1 => Kind::Code,
             l if l == KINDS + 2 => Kind::Equation,
+            l if l == KINDS + 3 => Kind::Embed,
             l => Kind::Other(l),
         }
     }
