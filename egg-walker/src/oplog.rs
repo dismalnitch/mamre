@@ -1806,20 +1806,21 @@ impl<T> OpLog<T> {
             reach(&mut queue, &mut one_sided, lv, TO);
         }
         let mut visited: Vec<(Lv, u8)> = Vec::new();
+        // An undelete needs the delete it undoes replayed too, so the item
+        // it brings back is known: the base can't hold it. Events are
+        // visited latest first, and a delete comes before its undelete, so
+        // they're all replayed once the earliest one needed is visited.
+        let mut earliest_needed: Option<Lv> = None;
         loop {
-            if one_sided == 0 {
+            let undoes_replayed = match (earliest_needed, visited.last()) {
+                (Some(d), Some(&(last, _))) => last <= d,
+                _ => true,
+            };
+            if one_sided == 0 && undoes_replayed {
                 let base: Vec<Lv> = queue.keys().copied().collect();
                 let mut replayed: Vec<Lv> = visited.iter().map(|&(lv, _)| lv).collect();
                 replayed.sort_unstable();
-                // An undelete needs the delete it undoes replayed too, so
-                // the item it brings back is known: the base can't hold it.
-                let undoes_replayed = || {
-                    replayed.iter().all(|&lv| {
-                        self.needs_replayed(lv)
-                            .is_none_or(|d| replayed.binary_search(&d).is_ok())
-                    })
-                };
-                if self.all_include(&replayed, &base) && undoes_replayed() {
+                if self.all_include(&replayed, &base) {
                     let mut old = Vec::new();
                     let mut new = Vec::new();
                     for &(lv, side) in &visited {
@@ -1841,6 +1842,9 @@ impl<T> OpLog<T> {
                 one_sided -= 1;
             }
             visited.push((lv, side));
+            if let Some(d) = self.needs_replayed(lv) {
+                earliest_needed = Some(earliest_needed.map_or(d, |e| e.min(d)));
+            }
             for p in self.parents(lv) {
                 reach(&mut queue, &mut one_sided, p, side);
             }

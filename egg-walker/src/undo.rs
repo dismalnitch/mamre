@@ -232,6 +232,20 @@ impl Accountant {
             .copied()
             .filter(|&e| matches!(log.event(e).op, Op::Aside(Aside::CommentAdd { .. })))
             .collect();
+        // What the step's undeletes brought back, read all at once.
+        let undeleted: Vec<Lv> = events
+            .iter()
+            .filter(|e| !cancelled.contains(e))
+            .filter_map(|&e| match log.op(e) {
+                Op::Undelete { target } => Some(target),
+                _ => None,
+            })
+            .collect();
+        let brought: HashMap<Lv, Lv> = undeleted
+            .iter()
+            .copied()
+            .zip(self.deleted_by_each(log, &undeleted))
+            .collect();
         for &e in &events {
             if cancelled.contains(&e) {
                 continue;
@@ -259,7 +273,7 @@ impl Accountant {
                     }
                 }
                 Op::Undelete { target } => {
-                    to_delete.insert(self.deleted_by(log, target));
+                    to_delete.insert(brought[&target]);
                 }
                 Op::Mark { .. } => marks.push((e, log.event(e).parents)),
                 Op::Aside(Aside::RangeAdd { .. }) => {
@@ -434,14 +448,22 @@ impl Accountant {
         books.merge(own, now);
         let mut to_delete: BTreeSet<Lv> = BTreeSet::new();
         let mut to_undo: Vec<Lv> = Vec::new();
+        let undeleted: Vec<Lv> = evs
+            .iter()
+            .filter_map(|&e| match own.op(e) {
+                Op::Undelete { target } => Some(target),
+                _ => None,
+            })
+            .collect();
+        let mut brought = books.deleted_by_each(own, &undeleted).into_iter();
         for &e in evs {
             match own.op(e) {
                 Op::Insert { .. } => {
                     to_delete.insert(e);
                 }
                 Op::Delete { .. } => to_undo.push(e),
-                Op::Undelete { target } => {
-                    to_delete.insert(books.deleted_by(own, target));
+                Op::Undelete { .. } => {
+                    to_delete.insert(brought.next().expect("one for each undelete"));
                 }
                 _ => unreachable!("a text container holds only inserts, deletes and undeletes"),
             }
@@ -466,6 +488,41 @@ impl Accountant {
             v = log.add_undo(agent, &v, to_undo);
         }
         v
+    }
+
+    /// The items deletes `ds` removed, in order: [`deleted_by`](Self::deleted_by)
+    /// for each, but deletes the books no longer remember, each made just
+    /// after the one before (a run of them, as deleting or moving a
+    /// chapter makes), are read with one rebuild of the books, not one each.
+    pub(crate) fn deleted_by_each<T: Clone>(&self, log: &OpLog<T>, ds: &[Lv]) -> Vec<Lv> {
+        let mut sorted = ds.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut found: HashMap<Lv, Lv> = HashMap::new();
+        // The identities just after the last delete read, and which it was.
+        let mut after: Option<(Lv, crate::Identities)> = None;
+        for d in sorted {
+            if let Some(item) = self.identities().removed(d) {
+                found.insert(d, item);
+                continue;
+            }
+            let event = log.event(d);
+            let Op::Delete { pos } = event.op else {
+                unreachable!("{d} is a delete")
+            };
+            let mut ids = match after.take() {
+                Some((prev, ids)) if event.parents == [prev] => ids,
+                _ => {
+                    let mut books = Accountant::new();
+                    books.merge(log, &event.parents);
+                    books.identities().clone()
+                }
+            };
+            found.insert(d, ids.item(pos));
+            ids.delete(pos, d, 1);
+            after = Some((d, ids));
+        }
+        ds.iter().map(|d| found[d]).collect()
     }
 
     /// The item delete `d` removed.
@@ -496,14 +553,19 @@ impl Accountant {
         }
         let mut before = Accountant::new();
         before.merge(log, &log.event(events[0]).parents);
-        // Each item's last level in the step.
+        // Each item's last level in the step. The books at each mark are
+        // the ones at the mark before, brought up to it: one replay of
+        // the step, not a rebuild for each mark.
         let mut last: HashMap<Lv, u8> = HashMap::new();
         let mut order: Vec<Lv> = Vec::new();
+        let mut at = before.clone();
         for (m, parents) in marks {
             let Op::Mark { pos, level } = log.event(*m).op else {
                 unreachable!("a mark")
             };
-            let mut at = Accountant::new();
+            // A step is one writer's, made here: each of its events saw
+            // the one before.
+            debug_assert!(at.version().iter().all(|&v| log.contains(parents, v)));
             at.merge(log, parents);
             let item = at.identities().item(pos);
             if last.insert(item, level).is_none() {

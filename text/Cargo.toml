@@ -23,3 +23,7 @@ harness = false
 [[bench]]
 name = "reconcile"
 harness = false
+
+[[bench]]
+name = "sections"
+harness = false
