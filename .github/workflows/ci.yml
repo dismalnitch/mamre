@@ -29,5 +29,4 @@ jobs:
       run: cargo test --verbose
     - name: Cap cargo cache
       run: |
-        T="$CI_CACHE/cargo-target"
-        if [ -d "$T" ] && [ "$(du -sk "$T" | cut -f1)" -gt 20971520 ]; then rm -rf "$T"; $
+        rm -rf "$T"; $
