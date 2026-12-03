@@ -44,12 +44,12 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
 
 use mamre::cursor::Bias;
 use mamre::{Item, SeekTarget, SumTree, Summary};
 
 use crate::blocks::Blocks;
+use crate::graves::{Graves, Unknown};
 use crate::ids::{Identities, Ids};
 use crate::key::Key;
 use crate::oplog::{Kind, Lv, Op, OpLog};
@@ -498,7 +498,7 @@ struct Walk<'a, T> {
     /// The identities of the document the merge started from, once each
     /// record knows whether it shows there; and which old delete removed
     /// each base item it did.
-    known: Option<(Ids, Arc<BTreeMap<Lv, Lv>>)>,
+    known: Option<Identities>,
     marked: bool,
     killers: HashMap<usize, Lv>,
     /// How many events were replayed, and stepped in full: what a merge
@@ -546,6 +546,8 @@ impl<T: Clone> OpLog<T> {
             ids.ids = new;
         }
         ids.learn(out.learned);
+        // Where deleted items lie isn't kept here.
+        ids.graves = None;
         out.out
     }
 
@@ -553,14 +555,57 @@ impl<T: Clone> OpLog<T> {
     /// document's moved blocks as well: the [`Accountant`]'s way.
     ///
     /// [`Accountant`]: crate::Accountant
+    ///
+    /// `line` is what `to` holds and `from` doesn't, if it's a
+    /// [`line`](Self::line) from `from`: then the books' graves are kept
+    /// up with it, and a line that brings items back needs no walk if they
+    /// know where those lie (see `graves.rs`).
     pub(crate) fn changes_kept(
         &self,
         from: &[Lv],
         to: &[Lv],
+        line: Option<&[Range<Lv>]>,
         ids: &mut Identities,
         blocks: &mut Blocks,
         recent: &Recent,
     ) -> Vec<Change<'_, T>> {
+        // A log with moves keeps moved blocks too: the walk's.
+        let line = line.filter(|_| !self.has_moves());
+        let any = |line: &[Range<Lv>], kind: Kind| line.iter().any(|s| self.kind(s.start) == kind);
+        if let Some(line) = line
+            && any(line, Kind::Undelete)
+            && let Some(graves) = &ids.graves
+        {
+            let mut graves = graves.clone();
+            let mut out = Changes::new(self);
+            out.ids = Some(ids.ids.clone());
+            if self.lay(line, ids, &mut graves, Some(&mut out)).is_ok() {
+                // The walk makes the same document, and marks the same
+                // items: checked for lines small enough not to slow a
+                // debug build down.
+                #[cfg(all(debug_assertions, not(feature = "perf")))]
+                if line.iter().map(|s| s.len()).sum::<usize>() <= 1000 {
+                    let (walked, _) = self.walk_into_kept(from, to, Some(ids), Some(blocks), Some(recent));
+                    let runs = |c: &Changes<'_, T>| c.ids.as_ref().expect("kept").runs().collect::<Vec<_>>();
+                    assert_eq!(runs(&out), runs(&walked), "laid as walked");
+                    let marks = |c: &Changes<'_, T>| {
+                        c.out
+                            .iter()
+                            .filter_map(|c| match *c {
+                                Change::Mark { item, pos, level } => Some((item, pos, level)),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(marks(&out), marks(&walked), "marked as walked");
+                }
+                ids.ids = out.ids.take().expect("kept above");
+                ids.graves = Some(graves);
+                ids.learn(out.learned);
+                return out.out;
+            }
+        }
+        let before = ids.ids.clone();
         let (out, _) = self.walk_into_kept(from, to, Some(ids), Some(blocks), Some(recent));
         if let Some(new) = out.ids {
             ids.ids = new;
@@ -569,7 +614,126 @@ impl<T: Clone> OpLog<T> {
             *blocks = new;
         }
         ids.learn(out.learned);
+        // The graves kept up, or dropped: a merge of concurrent edits can
+        // put an insert anywhere among deleted items. They start again,
+        // knowing none, at the next line that deletes anything.
+        let graves = match line {
+            Some(line) => ids
+                .graves
+                .take()
+                .or_else(|| any(line, Kind::Delete).then(|| Graves::of(&before))),
+            None => None,
+        };
+        ids.graves = graves.and_then(|mut graves| {
+            let line = line.expect("graves are kept only along a line");
+            self.lay(line, ids, &mut graves, None).ok().map(|()| graves)
+        });
+        debug_assert!(ids.graves.as_ref().is_none_or(|g| g.len() == ids.len()));
         out.out
+    }
+
+    /// Events `new` (sorted), as spans inside runs, if they make a line from
+    /// `from`: the first saw `from` and nothing else, and each after saw
+    /// the one before it and nothing else. Each lands as its author saw it.
+    pub(crate) fn line(&self, from: &[Lv], new: &[Lv]) -> Option<Vec<Range<Lv>>> {
+        let spans = self.spans_of(new);
+        let mut before: Vec<Lv> = from.to_vec();
+        before.sort_unstable();
+        let mut parents: Vec<Lv> = Vec::new();
+        for span in &spans {
+            parents.clear();
+            parents.extend(self.parents(span.start));
+            parents.sort_unstable();
+            if parents != before {
+                return None;
+            }
+            before.clear();
+            before.push(span.end - 1);
+        }
+        Some(spans)
+    }
+
+    /// Lays a [`line`](Self::line)'s events onto `graves`, each as its
+    /// author saw it, with the changes they make if `out`. [`Unknown`] if
+    /// an undelete's item isn't one `graves` holds as removed by its delete
+    /// alone; `ids` are the books' identities, for what each delete
+    /// removed.
+    pub(crate) fn lay<'a>(
+        &'a self,
+        line: &[Range<Lv>],
+        ids: &Identities,
+        graves: &mut Graves,
+        mut out: Option<&mut Changes<'a, T>>,
+    ) -> Result<(), Unknown> {
+        // What the line's own deletes removed, as runs: (delete, item, len).
+        let mut removed: Vec<(Lv, Lv, usize)> = Vec::new();
+        let removed_by = |removed: &[(Lv, Lv, usize)], d: Lv| -> Option<Lv> {
+            let i = removed.partition_point(|&(k, _, _)| k <= d);
+            match i.checked_sub(1).map(|i| removed[i]) {
+                Some((k, item, len)) if d < k + len => Some(item + (d - k)),
+                _ => ids.removed(d),
+            }
+        };
+        for span in line {
+            let (lv, n) = (span.start, span.len());
+            match self.op(lv) {
+                Op::Insert { pos, .. } => {
+                    graves.insert(pos, lv, n);
+                    if let Some(out) = out.as_deref_mut() {
+                        out.insert_run(pos, lv, n);
+                    }
+                }
+                Op::Delete { pos } => {
+                    let mut k = 0;
+                    for (item, len) in graves.delete(pos, lv, n) {
+                        removed.push((lv + k, item, len));
+                        if let Some(out) = out.as_deref_mut() {
+                            out.learned.extend((0..len).map(|j| (lv + k + j, item + j)));
+                        }
+                        k += len;
+                    }
+                    if let Some(out) = out.as_deref_mut() {
+                        out.delete_run(pos, n);
+                    }
+                }
+                Op::Undelete { .. } => {
+                    let mut k = 0;
+                    while k < n {
+                        // As many as undo deletes side by side that removed
+                        // items side by side.
+                        let d = self.undeleted(lv + k);
+                        let item = removed_by(&removed, d).ok_or(Unknown)?;
+                        let mut m = 1;
+                        while k + m < n
+                            && self.undeleted(lv + k + m) == d + m
+                            && removed_by(&removed, d + m) == Some(item + m)
+                        {
+                            m += 1;
+                        }
+                        for (pos, first, len) in graves.undelete(d, item, m)? {
+                            if let Some(out) = out.as_deref_mut() {
+                                // A change per run of inserts in the log.
+                                let mut j = 0;
+                                while j < len {
+                                    let run = self.run_of(first + j).end().min(first + len);
+                                    out.insert_run(pos + j, first + j, run - (first + j));
+                                    j = run - first;
+                                }
+                            }
+                        }
+                        k += m;
+                    }
+                }
+                Op::Mark { pos, level } => {
+                    if let Some(out) = out.as_deref_mut() {
+                        out.mark(graves.item(pos), Some(pos), level);
+                    }
+                }
+                Op::Aside(_) | Op::Elsewhere => {}
+                Op::Move { .. } | Op::Undo { .. } => return Err(Unknown),
+            }
+        }
+        Ok(())
     }
 
     /// Which insert each item at `version` came from.
@@ -634,7 +798,7 @@ impl<T: Clone> OpLog<T> {
         let old_len: usize = old.iter().map(|span| span.len()).sum();
         let base_ids = if old_len == 0 { out.ids.clone() } else { None };
         let mut walk = Walk::new(self, base, base_ids);
-        walk.known = known.map(|k| (k.ids.clone(), k.removed.clone()));
+        walk.known = known.cloned();
         // How many events have been replayed: where the next is in `order`.
         let mut at = 0;
         for (span, output) in order {
@@ -1765,13 +1929,13 @@ impl<'a, T: Clone> Walk<'a, T> {
         if let Some(ids) = &self.base_ids {
             return Some(ids.get(id - BASE_ITEM));
         }
-        let (ids, removed) = self.known.as_ref().filter(|_| self.marked)?;
+        let known = self.known.as_ref().filter(|_| self.marked)?;
         let (record, before) = self.record_at(&self.item_key(id));
         if record.in_from {
-            Some(ids.get(before.from + (id - record.id)))
+            Some(known.ids.get(before.from + (id - record.id)))
         } else {
             // Removed by a delete the document already had.
-            removed.get(self.killers.get(&id)?).copied()
+            known.removed(*self.killers.get(&id)?)
         }
     }
 
@@ -2146,5 +2310,118 @@ mod tests {
         // Four stretches typed, two of them splitting what was there, plus
         // the placeholder: a handful of records for 22 items.
         assert!(stats.records <= 8, "{} records", stats.records);
+    }
+
+    /// The document `books` make, applied from nothing, against the
+    /// reference's checkout at their version.
+    fn same_as_reference(log: &OpLog<char>, doc: &[char], books: &crate::Accountant) {
+        let want: String = crate::reference::checkout(log, books.version()).into_iter().collect();
+        assert_eq!(doc.iter().collect::<String>(), want);
+        assert_eq!(books.len(), doc.len());
+    }
+
+    /// Undo and redo of one's own step, round after round, are laid onto
+    /// the graves, never walked: each round costs the same (#7).
+    #[test]
+    fn undo_rounds_are_laid_not_walked() {
+        let mut log: OpLog<char> = OpLog::new();
+        let me = log.agent("me");
+        let mut books = crate::Accountant::new();
+        let mut doc: Vec<char> = Vec::new();
+        let v = log.add_insert(me, &[], 0, "one two three four five".chars());
+        for c in books.merge(&log, &v) {
+            c.apply(&mut doc);
+        }
+        log.begin_group(me);
+        let v = log.add_delete(me, books.version(), 4..14);
+        for c in books.merge(&log, &v) {
+            c.apply(&mut doc);
+        }
+        log.end_group(me);
+        for _ in 0..5 {
+            for c in books.undo_group(&mut log, me).expect("a step") {
+                c.apply(&mut doc);
+            }
+            same_as_reference(&log, &doc, &books);
+            assert_eq!(doc.iter().collect::<String>(), "one two three four five");
+            assert!(books.identities().graves.is_some(), "kept along the line");
+            for c in books.redo_group(&mut log, me).expect("an undo") {
+                c.apply(&mut doc);
+            }
+            same_as_reference(&log, &doc, &books);
+            assert_eq!(doc.iter().collect::<String>(), "one four five");
+        }
+        // The last redo's line, laid and walked, says the same.
+        let undo = books.undo_group(&mut log, me).expect("a step");
+        drop(undo);
+        let at = books.version().to_vec();
+        let redo = {
+            let v = books.make_redo(&mut log, me).expect("an undo");
+            let new = log.diff(&at, &v).1;
+            let mut new = new;
+            new.sort_unstable();
+            let line = log.line(&at, &new).expect("one's own step is a line");
+            let mut graves = books.identities().graves.clone().expect("kept");
+            assert!(log.lay(&line, books.identities(), &mut graves, None).is_ok(), "laid");
+            v
+        };
+        let mut walked = log.checkout(&at);
+        let (out, stats) = log.walk_into(&at, &redo, true, Some(books.identities()), None);
+        for c in out.out {
+            c.apply(&mut walked);
+        }
+        assert!(stats.replayed > 0, "the walk replays");
+        let mut laid = log.checkout(&at);
+        for c in books.merge(&log, &redo) {
+            c.apply(&mut laid);
+        }
+        assert_eq!(laid, walked);
+    }
+
+    /// A merge of concurrent edits drops the graves: an undo then takes
+    /// the walk, as before, and the next delete along a line starts them
+    /// again.
+    #[test]
+    fn a_concurrent_merge_drops_the_graves() {
+        let mut log: OpLog<char> = OpLog::new();
+        let (me, them) = (log.agent("me"), log.agent("them"));
+        let mut books = crate::Accountant::new();
+        let mut doc: Vec<char> = Vec::new();
+        let typed = log.add_insert(me, &[], 0, "hello world".chars());
+        for c in books.merge(&log, &typed) {
+            c.apply(&mut doc);
+        }
+        log.begin_group(me);
+        let v = log.add_delete(me, books.version(), 0..6);
+        for c in books.merge(&log, &v) {
+            c.apply(&mut doc);
+        }
+        log.end_group(me);
+        assert!(books.identities().graves.is_some());
+        // Typed elsewhere before the delete arrived there.
+        let theirs = log.add_insert(them, &typed, 5, ",".chars());
+        for c in books.merge(&log, &theirs) {
+            c.apply(&mut doc);
+        }
+        same_as_reference(&log, &doc, &books);
+        assert!(books.identities().graves.is_none(), "dropped");
+        for c in books.undo_group(&mut log, me).expect("a step") {
+            c.apply(&mut doc);
+        }
+        same_as_reference(&log, &doc, &books);
+        assert_eq!(doc.iter().collect::<String>(), "hello, world");
+        // A delete along a line: kept again, knowing only what's new.
+        log.begin_group(me);
+        let v = log.add_delete(me, books.version(), 5..7);
+        for c in books.merge(&log, &v) {
+            c.apply(&mut doc);
+        }
+        log.end_group(me);
+        assert!(books.identities().graves.is_some(), "started again");
+        for c in books.undo_group(&mut log, me).expect("a step") {
+            c.apply(&mut doc);
+        }
+        same_as_reference(&log, &doc, &books);
+        assert_eq!(doc.iter().collect::<String>(), "hello, world");
     }
 }

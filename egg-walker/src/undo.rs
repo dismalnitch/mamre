@@ -352,10 +352,10 @@ impl Accountant {
             v = log.add_undo(agent, &v, to_undo);
         }
         if !revived_marks.is_empty() {
-            let mut after = self.clone();
-            after.merge(log, &v);
+            let items: BTreeSet<Lv> = revived_marks.iter().map(|&(item, _)| item).collect();
+            let at: HashMap<Lv, usize> = self.shown_after(log, &v, &items).into_iter().collect();
             for (item, level) in revived_marks {
-                if let Some(&(_, pos)) = after.identities().positions(&[item].into()).first() {
+                if let Some(&pos) = at.get(&item) {
                     v = log.add_mark(agent, &v, pos, level);
                 }
             }
@@ -490,6 +490,26 @@ impl Accountant {
         v
     }
 
+    /// Where each of `items` shows at version `v`, a line of this
+    /// replica's own from the books' version: laid onto the graves, if
+    /// they're kept and hold what it brings back (see `graves.rs`), or else
+    /// a merge on a copy of the books.
+    fn shown_after<T: Clone>(&self, log: &OpLog<T>, v: &[Lv], items: &BTreeSet<Lv>) -> Vec<(Lv, usize)> {
+        if let Some(graves) = &self.identities().graves {
+            let (_, mut new) = log.diff(self.version(), v);
+            new.sort_unstable();
+            if let Some(line) = log.line(self.version(), &new) {
+                let mut graves = graves.clone();
+                if log.lay(&line, self.identities(), &mut graves, None).is_ok() {
+                    return graves.positions(items);
+                }
+            }
+        }
+        let mut after = self.clone();
+        after.merge(log, v);
+        after.identities().positions(items)
+    }
+
     /// The items deletes `ds` removed, in order: [`deleted_by`](Self::deleted_by)
     /// for each, but deletes the books no longer remember, each made just
     /// after the one before (a run of them, as deleting or moving a
@@ -557,13 +577,58 @@ impl Accountant {
         if marks.is_empty() {
             return Vec::new();
         }
+        let mut last: HashMap<Lv, u8> = HashMap::new();
+        let mut order: Vec<Lv> = Vec::new();
+        // Each mark's item and the level it replaced, noted as it was
+        // merged, if the step's events made a line: each saw the one
+        // before, so the first mark of an item replaced its level before
+        // the step.
+        let noted: Option<Vec<(Lv, u8)>> = marks.iter().map(|(m, _)| self.marked.get(m).copied()).collect();
+        if let Some(noted) = noted
+            && log.line(&log.event(events[0]).parents, events).is_some()
+        {
+            let mut was: HashMap<Lv, u8> = HashMap::new();
+            for ((m, _), (item, old)) in marks.iter().zip(noted) {
+                let Op::Mark { level, .. } = log.event(*m).op else {
+                    unreachable!("a mark")
+                };
+                if last.insert(item, level).is_none() {
+                    order.push(item);
+                    was.insert(item, old);
+                }
+            }
+            let got: Vec<(Lv, u8)> = order
+                .into_iter()
+                .filter(|item| self.level(*item) == last[item])
+                .map(|item| (item, was[&item]))
+                .filter(|&(item, old)| old != last[&item])
+                .collect();
+            // The notes say what a replay of the step would: checked for
+            // steps small enough not to slow a debug build down.
+            #[cfg(all(debug_assertions, not(feature = "perf")))]
+            if events.len() <= 1000 {
+                assert_eq!(got, self.old_levels_replayed(log, events, marks));
+            }
+            return got;
+        }
+        self.old_levels_replayed(log, events, marks)
+    }
+
+    /// [`old_levels`](Self::old_levels), by a replay of the step from
+    /// books rebuilt at its start.
+    fn old_levels_replayed<T: Clone>(
+        &self,
+        log: &OpLog<T>,
+        events: &[Lv],
+        marks: &[(Lv, Vec<Lv>)],
+    ) -> Vec<(Lv, u8)> {
+        let mut last: HashMap<Lv, u8> = HashMap::new();
+        let mut order: Vec<Lv> = Vec::new();
         let mut before = Accountant::new();
         before.merge(log, &log.event(events[0]).parents);
         // Each item's last level in the step. The books at each mark are
         // the ones at the mark before, brought up to it: one replay of
         // the step, not a rebuild for each mark.
-        let mut last: HashMap<Lv, u8> = HashMap::new();
-        let mut order: Vec<Lv> = Vec::new();
         let mut at = before.clone();
         for (m, parents) in marks {
             let Op::Mark { pos, level } = log.event(*m).op else {
