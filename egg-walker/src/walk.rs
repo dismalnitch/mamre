@@ -1088,6 +1088,10 @@ impl<'a, T: Clone> Walk<'a, T> {
         if n == 1 {
             return;
         }
+        if self.log.kind(lv) == Kind::Undelete {
+            self.carry_on_undeleting(lv, n - 1, out);
+            return;
+        }
         let rest = lv + 1..lv + n;
         let done = match self.log.kind(lv) {
             Kind::Insert => self.carry_on_typing(lv, n - 1, out.as_deref_mut()),
@@ -1191,6 +1195,83 @@ impl<'a, T: Clone> Walk<'a, T> {
             if !was_dead && let Some(out) = out.as_deref_mut() {
                 out.delete_run(self.effect_pos(&key, id), m);
             }
+            x += m;
+        }
+    }
+
+    /// The `n` undeletes after `lv`, which was just stepped: a record at a
+    /// time where they undo deletes of items side by side, in order, that
+    /// nothing undid before (as an undo of a deleted or moved stretch
+    /// makes), so each piece costs a split at either end, not one per
+    /// item. Any other is stepped alone.
+    fn carry_on_undeleting(&mut self, lv: Lv, n: usize, mut out: Option<&mut Changes<'a, T>>) {
+        let end = lv + n + 1;
+        let mut x = lv + 1;
+        while x < end {
+            let d = self.log.undeleted(x);
+            let fresh = |w: &Self, d: Lv| !w.undos.contains_key(&d) && !w.undone.contains(&d);
+            let item = match self.targets.get(&d) {
+                Some(&item) if fresh(self, d) => item,
+                _ => {
+                    self.step(x, out.as_deref_mut());
+                    x += 1;
+                    continue;
+                }
+            };
+            let key = self.item_key(item);
+            let (record, _) = self.record_at(&key);
+            // As many as undo the next deletes, of the next items, in this
+            // record: a record's items are all in one state.
+            let room = record.id + record.len - item;
+            let mut m = 1;
+            while m < room && x + m < end {
+                let dm = self.log.undeleted(x + m);
+                if dm != d + m || self.targets.get(&dm) != Some(&(item + m)) || !fresh(self, dm) {
+                    break;
+                }
+                m += 1;
+            }
+            if item + m < record.id + record.len {
+                self.split(&record, item + m - record.id);
+            }
+            if item > record.id {
+                self.split(&record, item - record.id);
+            }
+            let revived = self
+                .records
+                .update_at(&At(&key), Bias::Left, |r| {
+                    r.prepare = match r.prepare {
+                        Prepare::Deleted(1) => Prepare::Inserted,
+                        Prepare::Deleted(k) => Prepare::Deleted(k - 1),
+                        state => unreachable!("undoing delete {d} of an item {state:?}"),
+                    };
+                    r.dead -= 1;
+                    r.dead == 0
+                })
+                .expect("the items are in the tree");
+            for k in 0..m {
+                self.undos.insert(d + k, 1);
+                self.undone.insert(d + k);
+            }
+            if revived && let Some(out) = out.as_deref_mut() {
+                let pos = self.effect_pos(&key, item);
+                // Their identities, in runs of consecutive inserts.
+                let mut k = 0;
+                while k < m {
+                    let first = self.identity(item + k);
+                    let mut run = 1;
+                    while k + run < m
+                        && self.identity(item + k + run) == first + run
+                        && self.log.items(first, run + 1).is_some()
+                    {
+                        run += 1;
+                    }
+                    out.insert_run(pos + k, first, run);
+                    k += run;
+                }
+            }
+            self.replayed += m;
+            self.prepared = vec![x + m - 1];
             x += m;
         }
     }

@@ -493,14 +493,16 @@ impl Accountant {
     /// The items deletes `ds` removed, in order: [`deleted_by`](Self::deleted_by)
     /// for each, but deletes the books no longer remember, each made just
     /// after the one before (a run of them, as deleting or moving a
-    /// chapter makes), are read with one rebuild of the books, not one each.
+    /// chapter makes), are read from one copy of the books, not one each:
+    /// the books kept at a recent version if the run's start is one, or
+    /// else rebuilt.
     pub(crate) fn deleted_by_each<T: Clone>(&self, log: &OpLog<T>, ds: &[Lv]) -> Vec<Lv> {
         let mut sorted = ds.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
         let mut found: HashMap<Lv, Lv> = HashMap::new();
         // The identities just after the last delete read, and which it was.
-        let mut after: Option<(Lv, crate::Identities)> = None;
+        let mut after: Option<(Lv, crate::ids::Ids)> = None;
         for d in sorted {
             if let Some(item) = self.identities().removed(d) {
                 found.insert(d, item);
@@ -512,14 +514,18 @@ impl Accountant {
             };
             let mut ids = match after.take() {
                 Some((prev, ids)) if event.parents == [prev] => ids,
-                _ => {
-                    let mut books = Accountant::new();
-                    books.merge(log, &event.parents);
-                    books.identities().clone()
-                }
+                // The books at a recent version, kept, or rebuilt.
+                _ => match self.recent.at(&event.parents) {
+                    Some(kept) => kept.ids.clone(),
+                    None => {
+                        let mut books = Accountant::new();
+                        books.merge(log, &event.parents);
+                        books.identities().ids.clone()
+                    }
+                },
             };
-            found.insert(d, ids.item(pos));
-            ids.delete(pos, d, 1);
+            found.insert(d, ids.get(pos));
+            ids.remove(pos..pos + 1);
             after = Some((d, ids));
         }
         ds.iter().map(|d| found[d]).collect()
