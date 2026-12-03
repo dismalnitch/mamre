@@ -18,6 +18,7 @@ use mamre::codec::{Codec, DecodeError, get_usize, put_usize};
 use mamre::cursor::Bias;
 use mamre::{Item, SumTree, Summary};
 
+use crate::graves::Graves;
 use crate::oplog::Lv;
 
 /// Items `first..first + len`, side by side.
@@ -68,14 +69,38 @@ impl Item for Run {
 ///
 /// An undo that brings back an item a merge doesn't otherwise know (one
 /// from before the versions met) finds it here, so it costs what the merge
-/// does. Deletes older than the window are forgotten: undoing one of those
-/// still works, by a checkout of the history, but slower.
+/// does. Only the latest deletes, the window, are saved; older ones are
+/// kept in memory, in runs, for as long as the replica runs. After a load,
+/// undoing a delete older than the window still works, by a checkout of
+/// the history, but slower.
 #[derive(Clone)]
 pub struct Identities {
     pub(crate) ids: Ids,
     /// Delete to the insert of the item it removed, for the latest deletes.
     pub(crate) removed: Arc<BTreeMap<Lv, Lv>>,
+    /// The same for deletes past the window, as runs: memory only, never
+    /// saved, so what an old delete removed is found without a replay for
+    /// as long as the replica runs.
+    older: Arc<BTreeMap<Lv, Older>>,
+    /// Where the deleted items lie, while that's known (see `graves.rs`):
+    /// memory only.
+    pub(crate) graves: Option<Graves>,
     window: usize,
+}
+
+/// Deletes `start..start + len` (the map's key is `start`) removed items
+/// `item`, `item + 1`, and on; or, `down`, `item`, `item - 1`, and on.
+#[derive(Clone, Copy, Debug)]
+struct Older {
+    item: Lv,
+    len: usize,
+    down: bool,
+}
+
+impl Older {
+    fn at(&self, k: usize) -> Lv {
+        if self.down { self.item - k } else { self.item + k }
+    }
 }
 
 impl Default for Identities {
@@ -99,6 +124,8 @@ impl Identities {
         Identities {
             ids: Ids::default(),
             removed: Arc::new(BTreeMap::new()),
+            older: Arc::new(BTreeMap::new()),
+            graves: Some(Graves::default()),
             window,
         }
     }
@@ -164,13 +191,20 @@ impl Identities {
 
     /// The item delete `delete` removed, if it's remembered.
     pub fn removed(&self, delete: Lv) -> Option<Lv> {
-        self.removed.get(&delete).copied()
+        if let Some(&item) = self.removed.get(&delete) {
+            return Some(item);
+        }
+        let (&start, run) = self.older.range(..=delete).next_back()?;
+        (delete - start < run.len).then(|| run.at(delete - start))
     }
 
     /// A local insert: events `first..first + len`, typed forward from
     /// `pos`, as [`OpLog::add_insert`](crate::OpLog::add_insert) makes.
     pub fn insert(&mut self, pos: usize, first: Lv, len: usize) {
         self.ids.insert(pos, first, len);
+        if let Some(graves) = &mut self.graves {
+            graves.insert(pos, first, len);
+        }
     }
 
     /// A local delete: events `first..first + len`, each removing the item
@@ -180,6 +214,9 @@ impl Identities {
             .map(|k| (first + k, self.ids.get(pos + k)))
             .collect();
         self.ids.remove(pos..pos + len);
+        if let Some(graves) = &mut self.graves {
+            graves.delete(pos, first, len);
+        }
         self.learn(gone);
     }
 
@@ -227,19 +264,45 @@ impl Identities {
         Ok(Identities {
             ids: Ids { runs },
             removed: Arc::new(removed),
+            older: Arc::new(BTreeMap::new()),
+            // A file says nothing of where deleted items lie.
+            graves: None,
             window,
         })
     }
 
-    /// Remembers what deletes removed, forgetting the oldest past the
-    /// window.
+    /// Remembers what deletes removed. The oldest past the window leave
+    /// what's saved, for the runs kept in memory.
     pub(crate) fn learn(&mut self, removed: impl IntoIterator<Item = (Lv, Lv)>) {
         let map = Arc::make_mut(&mut self.removed);
         map.extend(removed);
+        if map.len() <= self.window {
+            return;
+        }
+        let older = Arc::make_mut(&mut self.older);
         while map.len() > self.window {
-            map.pop_first();
+            let (delete, item) = map.pop_first().expect("more than the window");
+            remember(older, delete, item);
         }
     }
+}
+
+/// Adds `delete` removed `item` to the runs, carrying on the run before
+/// it if it does.
+fn remember(older: &mut BTreeMap<Lv, Older>, delete: Lv, item: Lv) {
+    if let Some((&start, run)) = older.range_mut(..delete).next_back()
+        && start + run.len == delete
+    {
+        let last = run.at(run.len - 1);
+        let up = (run.len == 1 || !run.down) && last.checked_add(1) == Some(item);
+        let down = (run.len == 1 || run.down) && last.checked_sub(1) == Some(item);
+        if up || down {
+            run.down = down && !up;
+            run.len += 1;
+            return;
+        }
+    }
+    older.insert(delete, Older { item, len: 1, down: false });
 }
 
 #[derive(Clone, Default)]
@@ -392,6 +455,27 @@ fn join(a: &mut SumTree<Run>, mut b: SumTree<Run>) {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// Deletes past the window are remembered in memory, in runs, and
+    /// only the window is saved.
+    #[test]
+    fn deletes_past_the_window_are_remembered_unsaved() {
+        let mut ids = Identities::with_window(3);
+        ids.insert(0, 0, 10);
+        // Deleting forward: 100.. remove 2..; backspacing: 200.. remove 9, 8.
+        ids.delete(2, 100, 5);
+        ids.delete(4, 200, 1);
+        ids.delete(3, 201, 1);
+        let all: Vec<_> = [100, 102, 104, 200, 201].iter().map(|&d| ids.removed(d)).collect();
+        assert_eq!(all, [Some(2), Some(4), Some(6), Some(9), Some(8)]);
+        assert_eq!(ids.older.len(), 1, "one run");
+        let mut bytes = Vec::new();
+        ids.encode(&mut bytes);
+        let read = Identities::decode(&mut &bytes[..], 300).unwrap();
+        let saved: Vec<_> = [100, 104, 200, 201].iter().map(|&d| read.removed(d)).collect();
+        assert_eq!(saved, [None, Some(6), Some(9), Some(8)]);
+        assert!(read.graves.is_none(), "a file knows no graves");
+    }
 
     proptest! {
         /// Inserting and removing runs keeps the same identities, in the

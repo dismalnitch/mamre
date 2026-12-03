@@ -37,7 +37,7 @@ pub struct Accountant {
     outline: Outline,
     blocks: Blocks,
     /// The books at the latest versions, for a merge to start from.
-    recent: Recent,
+    pub(crate) recent: Recent,
     /// Each local writer's undo and redo stacks (see `undo.rs`): this
     /// replica's, not saved.
     pub(crate) history: std::collections::HashMap<crate::oplog::AgentId, crate::undo::History>,
@@ -47,6 +47,10 @@ pub struct Accountant {
     pub(crate) comments: crate::comments::Comments,
     /// Moves' copies (#68), and why each anchor is watched.
     moves: crate::follow::Moves,
+    /// Each mark merged along a line (see `graves.rs`): the item it marked,
+    /// and the level that item had just before. For an undo, which puts
+    /// back the levels its step's marks replaced: memory only.
+    pub(crate) marked: std::collections::HashMap<Lv, (Lv, u8)>,
 }
 
 impl Default for Accountant {
@@ -75,6 +79,7 @@ impl Accountant {
             ranges: Default::default(),
             comments: crate::comments::Comments::new(0),
             moves: Default::default(),
+            marked: Default::default(),
         }
     }
 
@@ -425,15 +430,37 @@ impl Accountant {
         new.sort_unstable();
         let copied = copied_among(log, &new);
         let refs = text_refs(log, &new);
-        new.retain(|&lv| log.kind(lv) == crate::oplog::Kind::Aside);
+        let line = log.line(&self.version, &new);
         let out = log.changes_kept(
             &self.version,
             &to,
+            line.as_deref(),
             &mut self.ids,
             &mut self.blocks,
             &self.recent,
         );
+        // Along a line, each mark makes one change, in order: noted, with
+        // the level its item had just before.
+        let mut marks: Vec<Lv> = match &line {
+            Some(_) => new
+                .iter()
+                .copied()
+                .filter(|&lv| matches!(log.op(lv), crate::Op::Mark { .. }))
+                .collect(),
+            None => Vec::new(),
+        };
+        let made = out.iter().filter(|c| matches!(c, Change::Mark { .. })).count();
+        if made != marks.len() {
+            marks.clear();
+        }
+        let mut marks = marks.into_iter();
+        new.retain(|&lv| log.kind(lv) == crate::oplog::Kind::Aside);
         for change in &out {
+            if let Change::Mark { item, .. } = *change
+                && let Some(mark) = marks.next()
+            {
+                self.marked.insert(mark, (item, self.outline.level(item)));
+            }
             self.anchors.apply(change);
             self.outline.apply(change);
             self.ranges.apply(change);
@@ -534,6 +561,7 @@ impl Accountant {
             ranges: crate::ranges::Ranges::stale(),
             comments: crate::comments::Comments::stale(),
             moves: crate::follow::Moves::stale(),
+            marked: Default::default(),
         })
     }
 }
