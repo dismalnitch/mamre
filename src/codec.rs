@@ -296,7 +296,38 @@ pub fn get_frame<'a>(input: &mut &'a [u8]) -> Result<(u8, &'a [u8]), DecodeError
 }
 
 /// The CRC-32C (Castagnoli) checksum of `bytes`.
+///
+/// On ARM (every Apple device this runs on) it's the CPU's own CRC32C
+/// instruction, eight bytes at a time: a file's whole history is checked
+/// on every open, and a byte at a time that showed in the time it took.
+/// Elsewhere, and on a CPU without it, a table, a byte at a time.
 pub fn crc32c(bytes: &[u8]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: the CPU has the CRC instructions: just checked.
+            return unsafe { crc32c_arm(bytes) };
+        }
+    }
+    crc32c_table(bytes)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32c_arm(bytes: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32cb, __crc32cd};
+    let mut crc = !0u32;
+    let mut words = bytes.chunks_exact(8);
+    for word in &mut words {
+        crc = __crc32cd(crc, u64::from_le_bytes(word.try_into().expect("eight bytes")));
+    }
+    for &b in words.remainder() {
+        crc = __crc32cb(crc, b);
+    }
+    !crc
+}
+
+fn crc32c_table(bytes: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0u32; 256];
         let mut i = 0;
@@ -466,6 +497,19 @@ mod tests {
         // The check value from the CRC catalogue.
         assert_eq!(crc32c(b"123456789"), 0xe306_9283);
         assert_eq!(crc32c(b""), 0);
+        assert_eq!(crc32c_table(b"123456789"), 0xe306_9283);
+    }
+
+    /// The CPU's checksum is the table's, at every length and alignment.
+    #[test]
+    fn crc32c_is_the_same_by_either_way() {
+        let bytes: Vec<u8> = (0..4099u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for start in 0..9 {
+            for len in [0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1000, 4090] {
+                let part = &bytes[start..start + len];
+                assert_eq!(crc32c(part), crc32c_table(part), "{start} + {len}");
+            }
+        }
     }
 
     #[test]
