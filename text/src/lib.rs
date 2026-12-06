@@ -547,6 +547,25 @@ impl Text {
         Text::open_with_measure(writer, bytes)
     }
 
+    /// The text a file holds, read from its last snapshot without reading
+    /// its history: what [`open`](Self::open) would give, at the cost of
+    /// the text's size, not the history's. `None` when that can't be
+    /// told so cheaply (the file ends in a save cut off partway, or isn't
+    /// a file): then open it.
+    ///
+    /// For showing a text straight away while it's opened elsewhere.
+    pub fn saved_text(bytes: &[u8]) -> Option<String> {
+        let doc = file::last_document::<Piece>(bytes).ok()??;
+        Some(
+            doc.into_iter()
+                .filter_map(|p| match p {
+                    Piece::Char(c) => Some(c),
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+
     /// [`new`](Self::new), with the user `writer` writes for (#84): the
     /// app's id for them, sent with the writer's edits, as
     /// [`set_user`](Self::set_user).

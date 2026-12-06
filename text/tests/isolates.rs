@@ -385,6 +385,8 @@ fn a_file_keeps_them() {
     let mut back = Text::open("me again", &file).unwrap();
     assert_eq!(back.to_string(), t.to_string());
     assert_eq!(back.isolates(), t.isolates());
+    // The text alone, without the history: the markers aren't in it.
+    assert_eq!(Text::saved_text(&file), Some(t.to_string()));
     // And it's still an isolate to type in.
     let word = back.isolates()[1].clone();
     let _ = back.insert_in(word.range.end, "d", word.id).unwrap();

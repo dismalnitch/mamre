@@ -137,6 +137,41 @@ pub fn load<T: Clone + Codec>(bytes: &[u8]) -> Result<Loaded<T>, LoadError> {
     Ok(loaded)
 }
 
+/// The document as the file's last record has it, without reading the
+/// history: `Some` only when that record is a whole snapshot, so it's the
+/// document as loading the whole file would leave it. `None` when the
+/// file ends in a chunk (a save cut off after it), anything in it is cut
+/// off or damaged, or it has no snapshot: then [`load`] it.
+///
+/// This is for showing a document straight away, while the history is
+/// read elsewhere: it costs the size of the document, not its history
+/// (every record's checksum is still checked).
+pub fn last_document<T: Clone + Codec>(bytes: &[u8]) -> Result<Option<Vec<T>>, LoadError> {
+    header(bytes)?;
+    let mut at = MAGIC.len() + 1;
+    let mut last: Option<&[u8]> = None;
+    while at < bytes.len() {
+        let mut input = &bytes[at..];
+        let Ok((kind, body)) = get_frame(&mut input) else {
+            return Ok(None);
+        };
+        at = bytes.len() - input.len();
+        match kind {
+            CHUNK => last = None,
+            SNAPSHOT => last = Some(body),
+            _ => {}
+        }
+    }
+    let Some(mut body) = last else {
+        return Ok(None);
+    };
+    let doc = (|| {
+        let n = get_usize(&mut body)?;
+        T::decode_run(n, &mut body)
+    })();
+    Ok(doc.ok())
+}
+
 /// Checks a file's magic and version, and returns the version.
 fn header(bytes: &[u8]) -> Result<u8, LoadError> {
     if bytes.len() < MAGIC.len() + 1 || &bytes[..MAGIC.len()] != MAGIC {
@@ -328,6 +363,38 @@ mod tests {
         );
         let loaded = load::<char>(&file).unwrap();
         assert_eq!(loaded.log.source(4), Some(1));
+    }
+
+    /// The last document reads without the history when the file ends in
+    /// a snapshot, and not when a chunk or damage follows it.
+    #[test]
+    fn the_last_document_is_the_last_snapshots() {
+        let mut log = OpLog::new();
+        let a = log.agent("a");
+        let mut books = Accountant::new();
+        let v = log.add_insert(a, &[], 0, "hello".chars());
+        books.merge(&log, &v);
+        let mut file = create();
+        assert_eq!(last_document::<char>(&file), Ok(None), "no snapshot");
+        let saved = save(&mut file, &log, 0, "hello".chars(), &books);
+        let hello: Vec<char> = "hello".chars().collect();
+        assert_eq!(last_document::<char>(&file), Ok(Some(hello.clone())));
+
+        let v = log.add_delete(a, &v, 0..1);
+        books.merge(&log, &v);
+        let whole = file.len();
+        save(&mut file, &log, saved, "ello".chars(), &books);
+        assert_eq!(last_document::<char>(&file), Ok(Some("ello".chars().collect())));
+
+        // Cut off after the second save's chunk: the snapshot is behind.
+        let mut chunk_only = file[..whole].to_vec();
+        let mut body = Vec::new();
+        log.encode_chunk(saved..log.len(), &mut body);
+        record(&mut chunk_only, CHUNK, &body);
+        assert_eq!(last_document::<char>(&chunk_only), Ok(None));
+        // Cut off partway through the second snapshot.
+        assert_eq!(last_document::<char>(&file[..file.len() - 3]), Ok(None));
+        assert_eq!(last_document::<char>(b"nope"), Err(LoadError::NotAFile));
     }
 
     /// A damaged record ends the dump, as it ends loading, and says so.

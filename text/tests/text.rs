@@ -374,6 +374,14 @@ fn files_keep_everything() {
     again.text.save(&mut file);
     assert_eq!(Text::open("a", &file).unwrap().to_string(), "second draft!");
     assert!(Text::open("a", b"not a file").is_err());
+    // The text alone reads from the last save, without the history; a
+    // replica that merged the other's edits writes one that reads too.
+    assert_eq!(Text::saved_text(&file).as_deref(), Some("second draft!"));
+    sync(&mut again, &mut b);
+    let mut theirs = Vec::new();
+    b.text.save(&mut theirs);
+    assert_eq!(Text::saved_text(&theirs), Some(b.text.to_string()));
+    assert_eq!(Text::saved_text(b"not a file"), None);
 }
 
 // ---- Many writers, a bad network ----
