@@ -434,6 +434,40 @@ fn decoding_refuses_a_container_its_run_didnt_see() {
     assert_eq!(refused(&bytes), "a target that isn't an earlier container its run saw");
 }
 
+/// A long run of writes into one container decodes, each checked against
+/// the write before it rather than walked back to the container's making
+/// (which made opening a file cost the square of its history); and a
+/// branch that never saw the container is still refused, however much the
+/// other branch wrote into it.
+#[test]
+fn many_writes_into_a_container_decode_and_a_branch_that_never_saw_it_doesnt() {
+    let mut log = OpLog::<char>::new();
+    let a = log.agent("a");
+    let b = log.agent("b");
+    let before = log.add_set(None, a, &[], "x", Value::Int(0));
+    let made = log.add_set(None, a, &before, "m", Value::New(ContainerKind::Map));
+    let mut v = made.clone();
+    for k in 0..20_000 {
+        v = log.add_set(Some(made[0]), a, &v, "k", Value::Int(k));
+    }
+    let started = std::time::Instant::now();
+    let mut back = OpLog::<char>::new();
+    assert_eq!(back.decode_chunk(&chunk(&log, 0)), Ok(log.len()));
+    // Walking back each time took seconds here, even optimized.
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+
+    // b saw only the write before the container, then writes into it.
+    let mut wrong = log.clone();
+    wrong.add_set(Some(made[0]), b, &before, "k", Value::Int(-1));
+    assert_eq!(
+        match OpLog::<char>::new().decode_chunk(&chunk(&wrong, 0)) {
+            Err(mamre::codec::DecodeError::Invalid(why)) => why,
+            other => panic!("not refused: {:?}", other.map(|_| ())),
+        },
+        "a target that isn't an earlier container its run saw"
+    );
+}
+
 #[test]
 fn decoding_refuses_a_target_past_the_table() {
     let (_, mut bytes) = noted();

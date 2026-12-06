@@ -78,6 +78,7 @@ mod blocks;
 pub mod copies;
 mod encode;
 mod ext;
+mod fast;
 mod follow;
 pub mod file;
 mod graves;

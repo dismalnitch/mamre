@@ -105,7 +105,7 @@
 //! an event's position fits its document is left to the walk (adversarial
 //! peers are M4's later work).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use mamre::codec::{
@@ -113,6 +113,7 @@ use mamre::codec::{
 };
 
 use crate::ext::{self, AsideJson, ChunkExt, Named};
+use crate::fast::{FastMap, FastSet};
 use crate::oplog::{AgentId, Aside, Kind, Lv, Op, OpLog, RunOp, normalize};
 use crate::value::{ContainerKind, Value};
 
@@ -239,7 +240,7 @@ type Piece = (usize, Range<Lv>);
 #[derive(Default)]
 struct AgentTable {
     agents: Vec<AgentId>,
-    index: HashMap<AgentId, usize>,
+    index: FastMap<AgentId, usize>,
 }
 
 impl AgentTable {
@@ -257,7 +258,7 @@ impl AgentTable {
 #[derive(Default)]
 struct ContainerTable {
     containers: Vec<Lv>,
-    index: HashMap<Lv, usize>,
+    index: FastMap<Lv, usize>,
 }
 
 impl ContainerTable {
@@ -272,7 +273,7 @@ impl ContainerTable {
 /// Each agent's seq where its last run so far in the chunk ended (0 before
 /// its first): a run's seq is written as its difference from that.
 #[derive(Default)]
-struct Seqs(HashMap<usize, u64>);
+struct Seqs(FastMap<usize, u64>);
 
 impl Seqs {
     fn expected(&self, agent: usize) -> u64 {
@@ -933,15 +934,15 @@ struct Planner<'a, T> {
     /// Each agent's new runs so far: first seq, first number, length.
     planned: Vec<Vec<(u64, Lv, usize)>>,
     /// The new events that add a range, for a range set to name.
-    new_ranges: std::collections::HashSet<Lv>,
+    new_ranges: FastSet<Lv>,
     /// The new events that add a comment, for its later events to name.
-    new_comments: std::collections::HashSet<Lv>,
+    new_comments: FastSet<Lv>,
     /// The chunk's container table (#69), as read.
     table: Vec<TableRef>,
     /// The container each new event edits so far.
     new_targets: Vec<Option<Lv>>,
     /// The new events that make a container, and its kind.
-    new_containers: HashMap<Lv, ContainerKind>,
+    new_containers: FastMap<Lv, ContainerKind>,
 }
 
 impl<'a, T: Clone> Planner<'a, T> {
@@ -967,7 +968,7 @@ impl<'a, T: Clone> Planner<'a, T> {
             new_comments: Default::default(),
             table,
             new_targets: Vec::new(),
-            new_containers: HashMap::new(),
+            new_containers: FastMap::default(),
         }
     }
 
@@ -1105,19 +1106,29 @@ impl<'a, T: Clone> Planner<'a, T> {
         }))
     }
 
-    /// Whether an event after `parents` saw `target`: from the chunk's new
-    /// events back into the log. Parents come before their events, so
-    /// nothing before `target` can lead to it.
+    /// Whether an event after `parents` saw container `target`: from the
+    /// chunk's new events back into the log. Parents come before their
+    /// events, so nothing before `target` can lead to it.
+    ///
+    /// An event that edits `target` saw it (that's checked of every event
+    /// a chunk brings, here; an event made here edits a container its
+    /// document has, or the caller made a mistake), so the walk stops at
+    /// one. Without that, each run
+    /// walked back to its container's making, and opening a file cost the
+    /// square of its history.
     fn saw(&self, parents: &[Lv], target: Lv) -> bool {
         let base = self.log.len();
         let mut todo: Vec<Lv> = parents.to_vec();
-        let mut seen: std::collections::HashSet<Lv> = Default::default();
+        let mut seen: FastSet<Lv> = FastSet::default();
         while let Some(v) = todo.pop() {
             if v == target {
                 return true;
             }
             if v < target || !seen.insert(v) {
                 continue;
+            }
+            if self.target_of(v) == Some(target) {
+                return true;
             }
             if v >= base {
                 todo.extend(&self.new_parents[v - base]);
@@ -1130,15 +1141,15 @@ impl<'a, T: Clone> Planner<'a, T> {
 
     /// Which of `targets` an event after `parents` saw, as
     /// [`saw`](Self::saw) says for each, in one walk back.
-    fn saw_each(&self, parents: &[Lv], targets: &[Lv]) -> std::collections::HashSet<Lv> {
-        let mut found = std::collections::HashSet::new();
+    fn saw_each(&self, parents: &[Lv], targets: &[Lv]) -> FastSet<Lv> {
+        let mut found = FastSet::default();
         let Some(&low) = targets.iter().min() else {
             return found;
         };
-        let want: std::collections::HashSet<Lv> = targets.iter().copied().collect();
+        let want: FastSet<Lv> = targets.iter().copied().collect();
         let base = self.log.len();
         let mut todo: Vec<Lv> = parents.to_vec();
-        let mut seen: std::collections::HashSet<Lv> = Default::default();
+        let mut seen: FastSet<Lv> = FastSet::default();
         while let Some(v) = todo.pop() {
             if v < low || !seen.insert(v) {
                 continue;
